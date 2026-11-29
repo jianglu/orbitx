@@ -16,8 +16,14 @@
   **确定性**熔融/载荷判据
 - "Orbital spacecraft reentry breakup"：熔融温度判据验证三个历史再入案例
 - AIAA 材料热退化研究：接近材料熔点为退化判据（铝合金 ~933 K）
-- **触地判据行业参考**：CS-25/14 CFR 25.473 设计触地速度 1.83/3.05 m/s、
-  载人舱 ~5–10 m/s 设计触地——设计触地速度即行业标准判据
+- **触地判据行业参考**：EASA CS-25 / FAA 14 CFR 25.473 设计垂直下沉率 1.83/3.05 m/s
+  （[EASA CS-25](https://www.easa.europa.eu/sites/default/files/dfu/CS-25%20Consolidated%20version.pdf)、
+  [MDPI 2025](https://www.mdpi.com/2226-4310/12/2/127)）、
+  载人舱 ~5–10 m/s 设计触地——法向设计触地速度即行业标准判据
+- **运载火箭气动/横向载荷参考**：NASA SP-8057
+  （[ntrs.nasa.gov 19730009154](https://ntrs.nasa.gov/citations/19730009154)）、
+  NASA 2024 Launch Vehicle Loads and Sizing（q-α / q-β 法向弯矩工况，
+  [ntrs.nasa.gov 20240002646](https://ntrs.nasa.gov/api/citations/20240002646/downloads/05-LV_Loads_Sizing.pdf)）
 - **空间热环境（2026-11-29 补全，双落档）**：
   - 太阳常数 1361 W/m² @ 1 AU：NASA TSIS-1
     （[earth.gsfc.nasa.gov](https://earth.gsfc.nasa.gov/climate/projects/solar-irradiance/science)）、
@@ -55,7 +61,7 @@
 | 动压 | `diagnostics.dynamic_pressure` | > `max_dynamic_pressure_pa` | 瞬时 |
 | 过载 | `load_factor × G0`（非引力加速度） | > `max_load_accel_mps2` | 瞬时 |
 | 热失效 | `skin_temp_k`（集总蒙皮积分状态） | > `max_temp_k` | 累积 |
-| 触地 | 接触事件 Δv（airborne 首次接触起累积速度变化） | > `max_touchdown_dv_mps` | 事件累积 |
+| 触地 | 接触事件法向速度变化分量 Δv_n（airborne 首次接触起沿当地径向法线累积） | > `max_touchdown_dv_mps` | 事件累积 |
 
 **承载极限加速度推导**（`max_load_accel_mps2 = min_i(load_n_i / m_sup_i)`）：
 刚体均匀加速度下，结构 i 承受内力 = m_above_i × a（其上方堆叠质量 × 加速度）；
@@ -118,7 +124,7 @@ q/temp 不进级 min，触地 Δv 与承载极限**不遮蔽**（冲击非气动
   ——**热失效语义：短时峰值烧不坏**
 - 数值稳定性：步长 20 ms ≪ 热时间常数 C/(4εσT³) ~2,200 s，显式 Euler 稳定；
   涂层校准下限 C_areal ≥ 1e3（τ ≥ 5 s）
-- 范围：羽流底热/多舱室导热不做（对齐既有裁定）；密度=0 气动项自然归零；
+- 范围：羽流底热/台面大气自然对流/多舱室导热不做（v1 一阶近似边界：标量过载/动压暂不拆横向 g 限与 q·α，台面驻留数分钟无自然对流温漂 <0.5 K）；密度=0 气动项自然归零；
   初温 288.15 K
 
 ## 4. 解体表现（用户裁定）

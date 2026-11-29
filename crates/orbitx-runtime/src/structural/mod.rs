@@ -194,7 +194,8 @@ impl StructuralState {
                     break;
                 }
             }
-            // 4) 触地 Δv（主簇级；事件沿 + 逐步速度差累积）
+            // 4) 触地 Δv（主簇级；仅计当地法向分量 Δv_n，对齐 CS-25.473 垂直下沉率，
+            //    防水平滑行减速误杀；pos=0 退化测试回落总模长）
             let in_contact = asm.last_surface_contact.in_contact;
             let vel = asm.state.vel;
             if in_contact && !self.prev_in_contact {
@@ -202,7 +203,14 @@ impl StructuralState {
             }
             if in_contact {
                 if let Some(pv) = self.prev_vel {
-                    self.episode_dv += (vel - pv).length();
+                    let dv_vec = vel - pv;
+                    let r_len = asm.state.pos.length();
+                    let dv_step = if r_len > 1e-6 {
+                        orbitx_math::dot(dv_vec, asm.state.pos * (1.0 / r_len)).abs()
+                    } else {
+                        dv_vec.length()
+                    };
+                    self.episode_dv += dv_step;
                 }
                 if triggered.is_none() {
                     if let Some((vi, lim)) = asm.vessels.iter().enumerate().find_map(|(vi, v)| {
@@ -349,6 +357,21 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         s0.docks = None; // from_spec 自动生成顶/底口
         let s1 = stage_spec("S2", limits1);
         Assembly::with_dock_links(&[s0, s1], StateVectors::default(), &[(0, 1, 1, 0)])
+    }
+
+    #[test]
+    fn horizontal_slide_contact_does_not_trigger_touchdown_dv() {
+        // 水平滑行减速 Δv=15 m/s、法向 Δv=0：按 CS-25.473 法向口径不得误判解体
+        let mut asm = two_stage_asm(Some(limits(5.0)), Some(limits(5.0)));
+        asm.state.pos = orbitx_math::Vec3::new(0.0, 6_371_010.0, 0.0);
+        let mut st = StructuralState::default();
+        asm.last_surface_contact.in_contact = true;
+        asm.state.vel = orbitx_math::Vec3::new(15.0, 0.0, 0.0);
+        let _ = st.after_step(&mut asm, 0.0, 0, 0.02, false, None);
+        asm.state.vel = orbitx_math::Vec3::ZERO; // 纯水平刹停 15 m/s
+        let out = st.after_step(&mut asm, 0.02, 20, 0.02, false, None);
+        assert!(out.breakup_cause.is_none(), "纯水平滑行不应触发触地解体");
+        assert!(!asm.vessels[0].destroyed);
     }
 
     #[test]
