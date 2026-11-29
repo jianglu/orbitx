@@ -955,16 +955,29 @@ impl Assembly {
         let vessel_indices: Vec<usize> = components.iter().map(|c| c.vessel_index).collect();
         for vi in vessel_indices {
             let thrust = thrust_telem.get(&vi).copied().unwrap_or_default();
-            // 组合体气动记在 aero_vi；其余船气动遥测置 0（推力仍用本船冻结值）。
+            // 组合体气动合力/力矩只记在 aero_vi（自由流代理是全簇一体算的）；
+            // 但环境标量（马赫/动压/密度）与簇过载 2026-11-29 起全体下发——
+            // q/temp/过载门限对坞接各船全程生效，密度供坞接船蒙皮热模型。
+            // （此前非代理船三者恒 0，门限对其形同虚设、只在分离后爆发。）
+            let aero_full = aero_scratch.last_aero.clone().unwrap_or_default();
             let (aero, density, load_factor, a_grav) = if vi == aero_vi {
                 (
-                    aero_scratch.last_aero.clone().unwrap_or_default(),
+                    aero_full,
                     aero_scratch.last_rho,
                     aero_scratch.last_nongrav_acc / G0,
                     aero_scratch.last_g_acc,
                 )
             } else {
-                (AeroForces::default(), 0.0, 0.0, aero_scratch.last_g_acc)
+                (
+                    AeroForces {
+                        mach: aero_full.mach,
+                        dynamic_pressure: aero_full.dynamic_pressure,
+                        ..AeroForces::default()
+                    },
+                    aero_scratch.last_rho,
+                    aero_scratch.last_nongrav_acc / G0,
+                    aero_scratch.last_g_acc,
+                )
             };
             self.apply_step_diagnostics(
                 vi,

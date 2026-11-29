@@ -1467,3 +1467,72 @@ fn mark_crashed_freezes_at_surface_corotation_velocity() {
     );
     assert!((asm.vessels[0].state.vel - expected).length() < 1e-9);
 }
+
+#[test]
+fn docked_vessels_get_cluster_load_and_env_scalars() {
+    // 2026-11-29 盲区修复：非气动代理船（坞接各船）此前 load_factor/density/q
+    // 恒 0——q/temp/过载门限对其形同虚设、只在分离后爆发。现在下发簇值
+    // （气动力/力矩仍为 0：自由流代理是全簇一体算的）。
+    let s0 = StageSpec::with_single_thruster(
+        "Core", 1000.0, 1000.0, 1000.0, 300.0,
+        Vec3::new(0.0, -5.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 10.0, 1.0, 1.0,
+    );
+    let s1 = StageSpec::with_single_thruster(
+        "Upper", 200.0, 500.0, 400.0, 300.0,
+        Vec3::new(0.0, -2.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 4.0, 1.0, 1.0,
+    );
+    let r = 6_371_000.0 + 50.0;
+    let period = 86_164.1;
+    let omega = Vec3::new(0.0, orbitx_math::PI2 / period, 0.0);
+    let pos = Vec3::new(0.0, 0.0, r);
+    let vel = surface_inertial_velocity(pos, omega) + Vec3::new(50.0, 0.0, 0.0);
+    let mut asm = Assembly::with_dock_links(
+        &[s0, s1],
+        StateVectors { pos, vel, ..Default::default() },
+        &[(0, 1, 1, 0)],
+    );
+    asm.atmosphere = Some(Box::new(crate::UsStd1976Atmosphere::new()));
+    asm.planet_radius = 6_371_000.0;
+    asm.sid_rot_period = period;
+    asm.planet_orientation.omega = omega;
+    let earth = GravBody {
+        pos: Vec3::ZERO,
+        mass: 5.972e24,
+        size: 6_371_000.0,
+        jcoeff: vec![],
+        rotation: None,
+        pines: None,
+    };
+    asm.step(0.05, StepEnv::primary0(&[earth]));
+    assert!(asm.components.len() >= 2, "两级坞接应成簇");
+    let d0 = asm.diagnostics();
+    assert!(d0.load_factor > 1e-3, "主动船簇过载 {}", d0.load_factor);
+    assert!(d0.density > 0.5, "主动船密度 {}", d0.density);
+    assert!(d0.dynamic_pressure > 1.0, "主动船动压 {}", d0.dynamic_pressure);
+    let other = asm
+        .components
+        .iter()
+        .map(|c| c.vessel_index)
+        .find(|&vi| vi != asm.active)
+        .expect("应存在非主动坞接船");
+    let d1 = &asm.vessels[other].diagnostics;
+    assert!(
+        (d1.load_factor - d0.load_factor).abs() < 1e-9,
+        "坞接船过载应等于簇值: {} vs {}",
+        d1.load_factor,
+        d0.load_factor
+    );
+    assert!(
+        (d1.density - d0.density).abs() < 1e-9,
+        "坞接船密度应等于簇值: {} vs {}",
+        d1.density,
+        d0.density
+    );
+    assert!(
+        (d1.dynamic_pressure - d0.dynamic_pressure).abs() < 1e-6,
+        "坞接船动压应等于簇值: {} vs {}",
+        d1.dynamic_pressure,
+        d0.dynamic_pressure
+    );
+    assert!(d1.drag_force.abs() < 1e-9, "坞接船气动合力应为 0（代理口径）");
+}
