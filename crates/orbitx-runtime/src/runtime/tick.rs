@@ -146,10 +146,32 @@ pub fn tick(
         }
     }
 
-    // 5.5 结构失效（PLAN_2）：四维判定 + 触地 Δv + 链式解体调度。
+    // 5.5 结构失效（PLAN_2）：四维判定 + 完整空间热平衡 + 触地 Δv + 链式解体调度。
     // 终局已由其它原因落定时跳过新判定，链队继续走完；首触发写
     // crash_msg（不即停——链式爆炸走完再暂停，事件随切片 TTL 下发）。
     {
+        let bodies = sim.world.psys.bodies();
+        let primary_body = sim.world.psys.primary_body();
+        let primary_pos = primary_body.pos;
+        let primary_th = primary_body.thermal.unwrap_or_default();
+        let star_name = sim.world.psys.star();
+        let star_body = if !star_name.is_empty() {
+            bodies.iter().find(|b| b.name == star_name)
+        } else {
+            bodies.iter().find(|b| b.name == "Sun")
+        };
+        let space_env = crate::structural::SpaceThermalEnv {
+            sun_pos_rel_planet: star_body.map(|b| b.pos - primary_pos),
+            irradiance_1au_w_m2: star_body
+                .and_then(|b| b.thermal)
+                .map(|t| t.irradiance_1au_w_m2)
+                .unwrap_or(0.0),
+            primary_radius_m: sim.asm.planet_radius,
+            albedo: primary_th.albedo,
+            planetary_ir_w_m2: primary_th.ir_flux_w_m2,
+            sutton_graves_k: primary_th.sutton_graves_k,
+            solar_atm_atten_per_pa: primary_th.solar_atm_atten_per_pa,
+        };
         let mut st = std::mem::take(&mut sim.structural);
         let s_out = st.after_step(
             &mut sim.asm,
@@ -157,6 +179,7 @@ pub fn tick(
             clock.sim_t_ms(),
             dt,
             !sim.crash_msg.is_empty() || !sim.landed_msg.is_empty() || !sim.launch_failed_msg.is_empty(),
+            Some(space_env),
         );
         sim.structural = st;
         if let Some(cause) = s_out.breakup_cause {

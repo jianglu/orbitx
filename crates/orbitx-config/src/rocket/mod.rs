@@ -235,6 +235,20 @@ pub struct StageConfig {
     /// 现有行为逐位不变。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural: Option<StructuralLimits>,
+    /// 级蒙皮热涂层（空间热平衡；面积加权有效值）。缺省 = 运行时模块默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<SkinThermalConfig>,
+}
+
+/// 级蒙皮热涂层参数（投影端按级内零件面积加权聚合；空间热平衡用）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SkinThermalConfig {
+    /// 太阳吸收率（无量纲 [0,1]；白漆/氧化铝典型 0.35）。
+    pub solar_absorptivity: f64,
+    /// 红外发射率（无量纲 (0,1]；基尔霍夫定律下同为行星红外吸收率）。
+    pub emissivity: f64,
+    /// 集总面热容 [J/(m²·K)]（≥1e3 保显式积分稳定；箱体典型 5e4）。
+    pub areal_heat_capacity_j_m2k: f64,
 }
 
 /// 结构承载能力限值（投影端按级内零件逐维聚合；判据见

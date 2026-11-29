@@ -20,8 +20,6 @@
 use orbitx_protocol::mem::ExplosionEventTelem;
 use orbitx_vessel::{Assembly, G0};
 
-use crate::session::SimBundle;
-
 /// 链式逐级爆炸间隔 [s]。
 pub const CHAIN_DELAY_S: f64 = 0.3;
 /// 爆炸脱离速度系数：`separation_impulse × K`（PLAN_2 常量）。
@@ -44,6 +42,26 @@ pub struct StructuralState {
     events: Vec<ExplosionEventTelem>,
 }
 
+/// 单步空间热环境输入（由 `tick.rs` 从 `PlanetarySystem` 组装；全部天体参数
+/// 来自 `[bodies.thermal]`，代码零硬编码）。
+#[derive(Clone, Copy, Debug)]
+pub struct SpaceThermalEnv {
+    /// 恒星相对主天体中心位置 [m]（`None` = 无恒星）。
+    pub sun_pos_rel_planet: Option<orbitx_math::Vec3>,
+    /// 恒星 1 AU 处太阳辐照度 [W/m²]。
+    pub irradiance_1au_w_m2: f64,
+    /// 主天体半径 [m]。
+    pub primary_radius_m: f64,
+    /// 主天体 Bond 反照率。
+    pub albedo: f64,
+    /// 主天体出射长波红外通量 [W/m²]。
+    pub planetary_ir_w_m2: f64,
+    /// 主天体 Sutton–Graves 气动加热常数 [kg^0.5/m]。
+    pub sutton_graves_k: f64,
+    /// 主天体太阳辐射大气衰减系数 [1/Pa]。
+    pub solar_atm_atten_per_pa: f64,
+}
+
 /// 单步产出。
 #[derive(Debug, Default)]
 pub struct StructuralOutcome {
@@ -60,7 +78,7 @@ impl StructuralState {
     }
 
     /// 步后判定与调度。`terminal_already` = 终局已由其它原因落定（跳过新
-    /// 判定，链队继续走完）。
+    /// 判定，链队继续走完）；`space_env = None` 时退化为纯气动（单测兼容）。
     pub fn after_step(
         &mut self,
         asm: &mut Assembly,
@@ -68,6 +86,7 @@ impl StructuralState {
         sim_t_ms: u64,
         dt: f64,
         terminal_already: bool,
+        space_env: Option<SpaceThermalEnv>,
     ) -> StructuralOutcome {
         let mut out = StructuralOutcome::default();
 
@@ -93,24 +112,65 @@ impl StructuralState {
             // 链未走完：跳过新判定（整船已在解体中）
             return out;
         }
-        // 2) 蒙皮温度积分（空速口径：与气动路径同源，q=½ρ·v_air² 反推）
+        // 2) 蒙皮温度积分（空速口径 + 完整空间热平衡；gate 维持挂在 structural 存在性）
         for v in &mut asm.vessels {
             let Some(lim) = v.structural else { continue };
             let _ = lim;
             if v.destroyed || v.crashed {
                 continue;
             }
+            let props = v
+                .thermal
+                .map(|t| orbitx_dynamics::thermal::SkinThermalProps {
+                    solar_absorptivity: t.solar_absorptivity,
+                    emissivity: t.emissivity,
+                    areal_heat_capacity_j_m2k: t.areal_heat_capacity_j_m2k,
+                })
+                .unwrap_or_default();
             let rho = v.diagnostics.density;
             let airspeed = if rho > 1e-12 {
                 (2.0 * v.diagnostics.dynamic_pressure / rho).sqrt()
             } else {
                 0.0
             };
-            let q_dot = orbitx_dynamics::thermal::stagnation_heat_flux_w_m2(
-                rho, v.radius, airspeed,
+            let (q_aero, q_space) = if let Some(env) = space_env {
+                let qa = orbitx_dynamics::thermal::stagnation_heat_flux_with_k_w_m2(
+                    env.sutton_graves_k,
+                    rho,
+                    v.radius,
+                    airspeed,
+                );
+                let alt_m = v.state.pos.length() - env.primary_radius_m;
+                let pressure_pa = asm
+                    .atmosphere
+                    .as_ref()
+                    .map(|a| a.pressure(alt_m))
+                    .unwrap_or(0.0);
+                let inp = orbitx_dynamics::thermal::SpaceThermalInput {
+                    vessel_pos_rel_planet: v.state.pos,
+                    sun_pos_rel_planet: env.sun_pos_rel_planet,
+                    irradiance_1au_w_m2: env.irradiance_1au_w_m2,
+                    planet_radius_m: env.primary_radius_m,
+                    pressure_pa,
+                    albedo: env.albedo,
+                    planetary_ir_w_m2: env.planetary_ir_w_m2,
+                    solar_atm_atten_per_pa: env.solar_atm_atten_per_pa,
+                };
+                let qs = orbitx_dynamics::thermal::space_heat_flux_w_m2(&inp, props);
+                (qa, qs)
+            } else {
+                let qa = orbitx_dynamics::thermal::stagnation_heat_flux_w_m2(
+                    rho, v.radius, airspeed,
+                );
+                (qa, 0.0)
+            };
+            let total_abs = q_aero * orbitx_dynamics::thermal::SKIN_WINDWARD_FACTOR + q_space;
+            v.skin_temp_k = orbitx_dynamics::thermal::advance_skin_temp_with_props_k(
+                v.skin_temp_k,
+                total_abs,
+                props,
+                dt,
             );
-            v.skin_temp_k =
-                orbitx_dynamics::thermal::advance_skin_temp_k(v.skin_temp_k, q_dot, dt);
         }
 
         // 3) 瞬时/累积维度判定（detached 碎片同样判定——再入解体物理成立）
@@ -298,7 +358,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         asm.last_surface_contact.in_contact = true;
         let mut st = StructuralState::default();
         for k in 0..1_000u64 {
-            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false, None);
             assert!(out.breakup_cause.is_none(), "台架静置不应触发解体");
         }
     }
@@ -316,7 +376,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
             for v in &mut asm.vessels {
                 v.state.vel = asm.state.vel;
             }
-            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false, None);
             if let Some(c) = out.breakup_cause {
                 cause = Some(c);
                 break;
@@ -338,7 +398,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
                 v.state.vel = asm.state.vel;
             }
             let _ = dv_step;
-            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false, None);
             assert!(out.breakup_cause.is_none(), "4 m/s 软着陆不应触发");
         }
     }
@@ -348,7 +408,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         let mut asm = two_stage_asm(Some(limits(5.0)), None);
         asm.vessels[0].diagnostics.dynamic_pressure = 60_000.0; // > 55,000
         let mut st = StructuralState::default();
-        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false);
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false, None);
         assert_eq!(out.breakup_cause.as_deref(), Some("动压超限"));
     }
 
@@ -361,7 +421,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         let mut st = StructuralState::default();
         let mut cause = None;
         for k in 0..10_000u64 {
-            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false, None);
             if let Some(c) = out.breakup_cause {
                 cause = Some(c);
                 break;
@@ -379,7 +439,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         asm.last_surface_contact.in_contact = true;
         let mut st = StructuralState::default();
         for k in 0..100u64 {
-            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false, None);
             assert!(out.breakup_cause.is_none());
         }
         assert!(asm.vessels[0].skin_temp_k >= 10_000.0 - 1e-6, "未配置级不积分");
@@ -401,7 +461,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         // 中段过载超限触发
         asm.vessels[1].diagnostics.load_factor = 80.0 / 9.80665 + 1.0;
         let mut st = StructuralState::default();
-        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false);
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false, None);
         assert_eq!(out.breakup_cause.as_deref(), Some("过载超限"));
         assert!(asm.vessels[1].destroyed, "origin 即刻爆炸");
         assert!(!asm.vessels[0].destroyed && !asm.vessels[2].destroyed);
@@ -409,11 +469,11 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         assert_eq!(st.chain_queue.len(), 3, "全链已调度（origin 条目下一步无害弹出）");
 
         // +0.3s：k=1 级到期（A 爆炸），链未空
-        let _ = st.after_step(&mut asm, 0.3, 300, 0.02, false);
+        let _ = st.after_step(&mut asm, 0.3, 300, 0.02, false, None);
         assert!(asm.vessels[0].destroyed);
         assert!(!asm.vessels[2].destroyed, "C 级 k=2 应在 0.6s");
         // +0.6s：k=2 级到期，链空
-        let out = st.after_step(&mut asm, 0.6, 600, 0.02, false);
+        let out = st.after_step(&mut asm, 0.6, 600, 0.02, false, None);
         assert!(out.chain_just_emptied, "链队排空应报告暂停时机");
         assert!(asm.vessels[2].destroyed);
         assert_eq!(st.events.len(), 3);
@@ -425,7 +485,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
         let mut asm = two_stage_asm(Some(limits(5.0)), None);
         asm.vessels[0].diagnostics.dynamic_pressure = 1e6;
         let mut st = StructuralState::default();
-        let out = st.after_step(&mut asm, 0.0, 0, 0.02, true);
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, true, None);
         assert!(out.breakup_cause.is_none(), "终局已定不再判定");
         assert!(!asm.vessels[0].destroyed);
         assert_eq!(st.chain_queue.len(), 0);

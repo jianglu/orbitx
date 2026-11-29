@@ -4,7 +4,9 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use orbitx_config::{AtmosphereConfig, EphemerisConfig, GravityConfig, RotationConfig};
+use orbitx_config::{
+    AtmosphereConfig, BodyThermalConfig, EphemerisConfig, GravityConfig, RotationConfig,
+};
 use orbitx_dynamics::PinesModel;
 use orbitx_dynamics::RotationState;
 use orbitx_math::consts::GGRAV;
@@ -84,6 +86,8 @@ pub struct CelestialBody {
     pub gravity: GravityModel,
     /// 仅 `dynamics` 天体携带，供主天体刷新大气。
     pub atmosphere: Option<AtmosphereConfig>,
+    /// 天体热环境参数（行星反照/红外/SG 常数/大气衰减，或恒星 1 AU 辐照）。
+    pub thermal: Option<BodyThermalConfig>,
     pub color: [f32; 4],
     pub radius_m: f64,
     pub min_render_radius: f32,
@@ -135,6 +139,7 @@ pub(crate) fn load_body(
     rotation: &Option<RotationConfig>,
     gravity: &Option<GravityConfig>,
     atmosphere: &Option<AtmosphereConfig>,
+    thermal: Option<BodyThermalConfig>,
     color: [f32; 4],
     min_render_radius: f32,
     parent_idx: Option<usize>,
@@ -165,6 +170,7 @@ pub(crate) fn load_body(
         } else {
             None
         },
+        thermal,
         color,
         radius_m: size,
         min_render_radius,

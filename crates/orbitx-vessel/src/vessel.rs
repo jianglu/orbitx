@@ -6,7 +6,8 @@ use crate::dock::DockPort;
 use crate::fuel::{parallel_axis_diag, PropellantTank};
 use crate::rcs::ThrusterGroup;
 use crate::stage::{
-    default_chord_dir, default_pmi, LiftingSurfaceSpec, StageGeometry, StageSpec, StructuralSpec,
+    default_chord_dir, default_pmi, LiftingSurfaceSpec, SkinThermalSpec, StageGeometry, StageSpec,
+    StructuralSpec,
     TankSpec, ThrusterSpec,
 };
 use crate::thruster::Thruster;
@@ -58,6 +59,8 @@ pub struct Vessel {
     pub destroyed: bool,
     /// 结构承载能力（PLAN_2；`None` = 不判定）。
     pub structural: Option<StructuralSpec>,
+    /// 级蒙皮热涂层（空间热平衡；`None` = 运行时模块默认值）。
+    pub thermal: Option<SkinThermalSpec>,
     /// 蒙皮温度 [K]（集总热模型状态，`thermal.rs` 积分；热失效判据输入）。
     /// 初值 = 台面标准环境温 288.15 K。
     pub skin_temp_k: f64,
@@ -132,6 +135,7 @@ impl Vessel {
             crashed: false,
             destroyed: false,
             structural: spec.structural,
+            thermal: spec.thermal,
             skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
@@ -454,6 +458,11 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             max_temp_k: s.max_temp_k,
             max_load_accel_mps2: s.max_load_accel_mps2,
             max_touchdown_dv_mps: s.max_touchdown_dv_mps,
+        }),
+        thermal: cfg.thermal.map(|t| SkinThermalSpec {
+            solar_absorptivity: t.solar_absorptivity,
+            emissivity: t.emissivity,
+            areal_heat_capacity_j_m2k: t.areal_heat_capacity_j_m2k,
         }),
     }
 }

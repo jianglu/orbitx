@@ -58,6 +58,7 @@ impl PlanetarySystem {
                 &body_cfg.rotation,
                 &body_cfg.gravity,
                 &body_cfg.atmosphere,
+                body_cfg.thermal,
                 body_cfg.color,
                 body_cfg.min_render_radius,
                 parent_idx,
@@ -114,6 +115,11 @@ impl PlanetarySystem {
 
     pub fn star(&self) -> &str {
         &self.star
+    }
+
+    /// 场景主天体（积分原点与大气/热环境所属天体）。
+    pub fn primary_body(&self) -> &CelestialBody {
+        &self.bodies[self.primary_idx]
     }
 
     pub fn body_index(&self, name: &str) -> Option<usize> {

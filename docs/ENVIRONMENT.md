@@ -60,6 +60,13 @@ impl PlanetarySystem {
 
 `load` 按 toml 建树。`dynamics = false` 的天体仍在 `bodies` 里并更新位置，但不进入 `grav_bodies`，也不提供大气。`rotation` 缺省或 `enabled = false`：转角冻在初值，地面风速为 0（`sid_rot_period = 0`）。没有 `ephemeris` 时位置锁在 `fixed_pos`（有父体则相对父体，否则绝对）。`advance` 只推进 MJD。
 
+### 天体热环境可选段 `[bodies.thermal]`（空间热平衡）
+
+全部天体/恒星热环境参数由 `scenario_xxx.toml` 的 `[bodies.thermal]` 可选段提供（代码零天体硬编码，算法见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §3）：
+- 行星字段：`albedo`（Bond 反照率，地球 `0.30`）、`ir_flux_w_m2`（出射长波红外，地球 `237.0`）、`sutton_graves_k`（Sutton–Graves 气动加热常数，地球 `1.7415e-4`）、`solar_atm_atten_per_pa`（太阳辐射大气衰减系数，地球 `3.63e-6`）
+- 恒星字段：`irradiance_1au_w_m2`（1 AU 处太阳辐照度，Sun `1361.0`）
+- **缺段语义**：主天体或恒星未配置 `[bodies.thermal]` 时，对应项均为 `0`（无气动加热/反照/红外/太阳直射，仅保留深空 2.725 K 辐射散热）；不做代码缺省，自定义场景须自行补段。
+
 ### G4 地表包门面（`attach_surface`，过渡）
 
 G4 为可测门面：宿主可对 `PlanetarySystem` 调用 `attach_surface`。**P5.1 权威调度**见 [`SURFACE_RUNTIME.md`](SURFACE_RUNTIME.md)（Runtime 并列持有 surface、分频预取/注入）；env **不**根据火箭位置预测缓存。

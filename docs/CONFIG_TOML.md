@@ -106,6 +106,7 @@ API：`RocketConfig::from_toml_str` / `to_toml_string` / `from_file` / `to_file`
 | `separation_tumble_rad_s` | float | 否 | rad/s | `0` | 分离姿态扰动：leave 体绕 `长轴 × 分离方向` 翻滚，鼻端外甩；径向侧挂填 `0.1–0.4`，轴向级间天然为零。**缺省 0 时运行时兜底 0.25**（仅侧挂径向分离生效；数据面建议显式填写） |
 | `tidaldamp` | float | 否 | — | `0` | 重力梯度阻尼（Orbiter `tidaldamp`） |
 | `structural` | 表 | 否 | — | 缺省不判定 | 结构承载能力（PLAN_2）：`max_dynamic_pressure_pa`/`max_temp_k`/`max_load_accel_mps2`/`max_touchdown_dv_mps`，投影端逐维聚合；判据见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) |
+| `thermal` | 表 | 否 | — | 运行时默认涂层 | 级蒙皮热涂层（空间热平衡，schema 2 不变）：`solar_absorptivity` / `emissivity` / `areal_heat_capacity_j_m2k`，投影端按级内零件面积加权聚合（整流罩遮蔽罩内载荷）；见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §3 |
 | `cd_mach` | `[[mach, cd], …]` | 否 | — | 运行时默认火箭表 | 轴向阻力 Cd(M) 查表；有表或 `lifting_surfaces` 时走火箭气动路径（见 [`AERO.md`](AERO.md)） |
 | `cn_alpha` | float? | 否 | 1/rad | 运行时 `2.0` | 势流小迎角斜率；力见 [`AERO.md`](AERO.md) |
 | `lifting_surfaces` | `LiftingSurfaceConfig[]` | 否 | — | `[]` | 升力面；`[[stages.lifting_surfaces]]` |

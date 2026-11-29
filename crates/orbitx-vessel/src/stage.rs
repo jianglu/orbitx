@@ -193,6 +193,19 @@ pub struct StructuralSpec {
     pub max_touchdown_dv_mps: f64,
 }
 
+/// 级蒙皮热涂层（空间热平衡；投影端面积加权有效值，键名契约见
+/// `docs/CONFIG_TOML.md`——与部件库 `StructuralComponent` / sim.toml
+/// `SimSkinThermal` 逐字一致）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkinThermalSpec {
+    /// 太阳吸收率（无量纲 [0,1]）。
+    pub solar_absorptivity: f64,
+    /// 红外发射率（无量纲 (0,1]；基尔霍夫定律下同为行星红外吸收率）。
+    pub emissivity: f64,
+    /// 集总面热容 [J/(m²·K)]。
+    pub areal_heat_capacity_j_m2k: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StageSpec {
     pub name: &'static str,
@@ -225,6 +238,8 @@ pub struct StageSpec {
     pub docks: Option<Vec<DockPort>>,
     /// 结构承载能力；`None` = 不判定，行为与既有版本逐位一致。
     pub structural: Option<StructuralSpec>,
+    /// 级蒙皮热涂层；`None` = 运行时模块默认值。
+    pub thermal: Option<SkinThermalSpec>,
 }
 
 impl StageSpec {

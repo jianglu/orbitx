@@ -11,12 +11,13 @@ pub mod scenario;
 pub mod system;
 
 pub use body::{
-    AtmosphereConfig, AtmosphereModel, BodyConfig, EphemerisConfig, GravityConfig, RotationConfig,
+    AtmosphereConfig, AtmosphereModel, BodyConfig, BodyThermalConfig, EphemerisConfig,
+    GravityConfig, RotationConfig,
 };
 pub use rocket::{
     builtin_aliases, builtin_rocket_toml, expand_rocket_spec, load_rocket_source, DockConfig,
-    DockLinkConfig, FinKindConfig, LiftingSurfaceConfig, RocketConfig, StageConfig, TankConfig,
-    ThrusterConfig,
+    DockLinkConfig, FinKindConfig, LiftingSurfaceConfig, RocketConfig, SkinThermalConfig,
+    StageConfig, TankConfig, ThrusterConfig,
 };
 pub use launchpad::{LaunchpadConfig, PadConfig, LAUNCHPAD_SCHEMA};
 pub use planetary_scenario::{resolve_scenario_spec, PlanetaryScenario};

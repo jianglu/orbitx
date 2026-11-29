@@ -25,6 +25,7 @@ fn rotation_disabled_reports_zero_period() {
         rotation_enabled: false,
         gravity: GravityModel::PointMass,
         atmosphere: None,
+        thermal: None,
         color: [1.0, 1.0, 1.0, 1.0],
         radius_m: 1.0,
         min_render_radius: 0.2,

@@ -18,7 +18,29 @@
 - AIAA 材料热退化研究：接近材料熔点为退化判据（铝合金 ~933 K）
 - **触地判据行业参考**：CS-25/14 CFR 25.473 设计触地速度 1.83/3.05 m/s、
   载人舱 ~5–10 m/s 设计触地——设计触地速度即行业标准判据
-- **Orbiter 对照**：核心无任何结构失效/触地判毁（`FLIGHTSTATUS_CRASHED` 从未
+- **空间热环境（2026-11-29 补全，双落档）**：
+  - 太阳常数 1361 W/m² @ 1 AU：NASA TSIS-1
+    （[earth.gsfc.nasa.gov](https://earth.gsfc.nasa.gov/climate/projects/solar-irradiance/science)）、
+    SORCE/TIM（[lasp.colorado.edu](https://lasp.colorado.edu/sorce/instruments/tim/science)）
+  - 航天器热环境（太阳/反照/行星红外）：Gilmore《Spacecraft Thermal Control
+    Handbook》2nd ed. 2002 Ch.2、NASA SP-8105
+    （[ntrs.nasa.gov 19730018163](https://ntrs.nasa.gov/citations/19730018163)）、
+    Anderson 2001 近地热环境参数指南
+    （[ntrs.nasa.gov 20020004360](https://ntrs.nasa.gov/api/citations/20020004360/downloads/20020004360.pdf)）、
+    ECSS-E-ST-31C
+    （[ecss.nl](https://ecss.nl/wp-content/uploads/standards/ecss-e/ECSS-E-ST-31C15November2008.pdf)）
+  - 球体对行星视角因子 `F=(1−cosρ)/2`：MIT OCW 16.851
+    （[ocw.mit.edu](https://ocw.mit.edu/courses/16-851-satellite-engineering-fall-2003/e3a84cc153960fff8d55480fe228bbcc_l23thermalcontro.pdf)）、
+    NASA S3VI
+    （[s3vi.ndc.nasa.gov](https://s3vi.ndc.nasa.gov/ssri-kb/static/resources/Preliminary_Thermal_Analysis_of_Small_Satellites.pdf)）、
+    Arifin 2008（[ejournal.brin.go.id](https://ejournal.brin.go.id/ijoa/article/download/12265/9574)）
+  - **Orbiter 对照**：核心只有光压（`Psys.cpp:806` 动量通量）与视圆盘重叠
+    光照因子（`Vessel.cpp:5329`），无热平衡；`DeltaGlider/ThermalSubsys.cpp`
+    （`:229-257` 太阳直射+圆柱地影+大气衰减、`:261-275` 行星红外 237 W/m²、
+    `:288-300` 反照 a=0.3、`:392-408` 黑体辐射）是本项目空间热平衡的参考
+    实现——本项目采纳其圆柱地影与常数，改用精确球体视角因子（DG 的
+    `(R/r)²` 近地在 LEO 过估 ~2×）
+- **Orbiter 对照（结构失效）**：核心无任何结构失效/触地判毁（`FLIGHTSTATUS_CRASHED` 从未
   赋值）；唯一样本 Delta-glider 损伤模型为概率式（p=1−exp(−α·dt)、默认关闭）
   ——本项目裁定**弃概率式**（概率=统计分散性建模非物理本体；确定性判据
   可测/可复现，与业界解体工具一致）
@@ -51,25 +73,52 @@ min 取最短板。m_sup 分类：堆叠承力件（body/级间分离器/整流�
 速度计天然免疫。**遮蔽规则**：整流罩只遮蔽气动量——罩内 payload 的
 q/temp 不进级 min，触地 Δv 与承载极限**不遮蔽**（冲击非气动量）。
 
-## 3. 热模型（`orbitx-dynamics/src/thermal.rs`，纯函数）
+## 3. 热模型（`orbitx-dynamics/src/thermal.rs`，纯函数；2026-11-29 扩展为完整空间热平衡）
 
-- 对流热流密度（Sutton–Graves 驻点公式，W/m²）：`q̇ = k·√(ρ/Rₙ)·v³`；
-  Earth `k = 1.7415e-4`（NASA TR R-376）；Rₙ = 级半径；**v 必须用空速**
+统一能量平衡（单位总表面积口径）：
+`C_areal·dT/dt = q̇_aero·η + q̇_sun + q̇_alb + q̇_ir − ε·σ·(T⁴ − T_space⁴)`
+
+- **对流气动加热**（Sutton–Graves 驻点公式，W/m²）：`q̇_aero = k·√(ρ/Rₙ)·v_air³`；
+  `k` 由主天体 `[bodies.thermal].sutton_graves_k` 传入（地球 1.7415e-4，NASA TR R-376；
+  旧签名 `stagnation_heat_flux_w_m2` 保留兼容）；Rₙ = 级半径；**v 必须用空速**
   （与气动路径同源，q=½ρ·v_air² 反推；惯性速度会在台面引入地转风虚热）
-- 集总蒙皮能量平衡：`C_areal·dT/dt = q̇·η − ε·σ·(T⁴ − T_sky⁴)`
+- **太阳直射**：`q̇_sun = 0.25·α_s·S(r)·sunlit·exp(-atten·p)`；
+  `S(r) = irradiance_1au·(AU/r_sun)²`（恒星 `[bodies.thermal].irradiance_1au_w_m2`，
+  地球场景 Sun=1361 W/m²）；0.25 = 集总球体投影面积比（A_proj/A_tot）；
+  圆柱地影判定（背阳侧 & 垂距 < R_p，与 DeltaGlider 同构；半影 ~10 s ≪ 小时级
+  热时间常数，误差 < 0.1 K）；大气衰减逐船按自身高度取气压（防 detached 碎片
+  串用主簇气压）；多体遮挡（如月球）为文档扩展位
+- **行星红外**：`q̇_ir = ε·Q_IR·F_p`；`F_p = 0.5·(1−√(1−(R_p/r)²))`（精确球体
+  视角因子，近地 →0.5；`r ≤ R_p` 守卫返回 0.5）；Q_IR = 地球 237 W/m²
+- **行星反照**：`q̇_alb = α_s·a·S(r)·F_p·max(cos θ_s, 0)`（a = 地球 0.30；
+  cos θ_s = 当地径向与太阳方向夹角余弦）
+- **深空辐射散热**：`ε·σ·(T⁴ − T_space⁴)`，`T_space = 2.725 K`（CMB）；大气层内
+  与太空段统一——近地面由行星红外（F_p→0.5）提供环境辐射平衡
 
-| 常量 | 值 | 说明 |
+**环境参数全部配置化**（`scenario_xxx.toml` `[bodies.thermal]` 可选段；代码零天体
+硬编码，缺段 = 无对应项，不做代码缺省）：`albedo`（地球 0.30）、`ir_flux_w_m2`
+（地球 237.0）、`sutton_graves_k`（地球 1.7415e-4）、`solar_atm_atten_per_pa`
+（地球 3.63e-6）、`irradiance_1au_w_m2`（Sun 1361.0）。
+
+**级蒙皮涂层**（`[stages.thermal]` 可选段 = 投影端面积加权有效值；键名契约
+`solar_absorptivity` / `emissivity` / `areal_heat_capacity_j_m2k` 与部件库
+`StructuralComponent` 逐字一致；缺省 = 模块默认值）：
+
+| 常量/默认值 | 值 | 说明 |
 |---|---|---|
-| `SUTTON_GRAVES_K_EARTH` | 1.7415e-4 kg^0.5/m | NASA TR R-376（Mars/Venus 扩展位预留） |
-| `SKIN_WINDWARD_FACTOR` η | 1.0 | 迎风因子保守上界（2026-11-29 数值验证定值：名义上升 ~330 K、再入数十秒破 500 K、亚轨道 +68 K——区分度达成） |
-| `SKIN_AREAL_HEAT_CAPACITY` | 5e4 J/(m²·K) | 箱壁贴低温推进剂=大热沉（非裸 3mm 铝 ~7.3e3） |
-| `SKIN_EMISSIVITY` ε | 0.8 | 铝氧化面典型值 |
-| `SKY_EFFECTIVE_TEMP_K` | 220 K | 晴空有效辐射温度工程典型值 |
+| `SKIN_SOLAR_ABSORPTIVITY` | 0.35 | 默认太阳吸收率（白漆/氧化铝典型，Gilmore Ch.2） |
+| `SKIN_EMISSIVITY` ε | 0.8 | 默认红外发射率（铝氧化面；基尔霍夫定律下同为行星红外吸收率） |
+| `SKIN_AREAL_HEAT_CAPACITY` | 5e4 J/(m²·K) | 默认集总面热容（箱壁贴低温推进剂大热沉；裸 3mm 铝 ~7.3e3） |
+| `SKIN_WINDWARD_FACTOR` η | 1.0 | 迎风因子保守上界 |
+| `DEEP_SPACE_TEMP_K` | 2.725 K | 宇宙微波背景（普适自然常数） |
 
-- 校准目标：名义上升 <450 K（body 500 K 限留余量）；持续再入（数十秒
-  峰值加热）才越限——**热失效语义：短时峰值烧不坏**
-- 数值稳定性：步长 20 ms ≪ 热时间常数 C/(4εσT³) ~2,200 s，显式 Euler 稳定
-- 范围：只做来流气动加热（羽流底热不做，对齐既有裁定）；密度=0 自然归零；
+- 校准目标（Python 机器定值，α=0.35/ε=0.80 基准）：LEO 400 km 日下点平衡
+  266.6 K、晨昏线 251.6 K、地影 192.8 K、GEO 地影 70.0 K、海平面日照 272.1 K；
+  名义上升 <450 K（body 500 K 限留余量）；持续再入（数十秒峰值加热）才越限
+  ——**热失效语义：短时峰值烧不坏**
+- 数值稳定性：步长 20 ms ≪ 热时间常数 C/(4εσT³) ~2,200 s，显式 Euler 稳定；
+  涂层校准下限 C_areal ≥ 1e3（τ ≥ 5 s）
+- 范围：羽流底热/多舱室导热不做（对齐既有裁定）；密度=0 气动项自然归零；
   初温 288.15 K
 
 ## 4. 解体表现（用户裁定）

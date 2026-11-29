@@ -43,6 +43,12 @@ gas_constant = 286.91
 gamma = 1.4
 alt_limit = 200000.0
 
+[bodies.thermal]
+albedo = 0.30
+ir_flux_w_m2 = 237.0
+sutton_graves_k = 1.7415e-4
+solar_atm_atten_per_pa = 3.63e-6
+
 [[bodies]]
 name = "Sun"
 mass = 1.9885e30
@@ -51,3 +57,6 @@ dynamics = false
 fixed_pos = [1.4959787e11, 0.0, 0.0]
 color = [1.0, 0.95, 0.8, 1.0]
 min_render_radius = 1.2
+
+[bodies.thermal]
+irradiance_1au_w_m2 = 1361.0

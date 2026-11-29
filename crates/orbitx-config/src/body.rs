@@ -39,6 +39,10 @@ pub struct BodyConfig {
     #[serde(default)]
     pub atmosphere: Option<AtmosphereConfig>,
 
+    /// 天体热环境配置（反照率 / 出射红外 / 气动加热常数 / 大气太阳衰减 / 1 AU 恒星辐照）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<BodyThermalConfig>,
+
     /// 渲染颜色 [r, g, b, a]。
     #[serde(default)]
     pub color: [f32; 4],
@@ -197,6 +201,26 @@ fn default_alt_limit() -> f64 {
     200e3
 }
 
+/// 天体热环境参数（`[bodies.thermal]` 可选段；全字段默认 0，未配置不生效）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyThermalConfig {
+    /// Bond 反照率（0..1，如地球 0.30；恒星留 0）。
+    #[serde(default)]
+    pub albedo: f64,
+    /// 出射长波红外通量 [W/m²]（如地球 237.0；恒星留 0）。
+    #[serde(default)]
+    pub ir_flux_w_m2: f64,
+    /// Sutton–Graves 对流气动加热常数 [kg^0.5/m]（如地球 1.7415e-4；无大气留 0）。
+    #[serde(default)]
+    pub sutton_graves_k: f64,
+    /// 太阳辐射大气衰减系数 [1/Pa]（`exp(-k·p)`，如地球 3.63e-6；无大气留 0）。
+    #[serde(default)]
+    pub solar_atm_atten_per_pa: f64,
+    /// 恒星 1 AU 处太阳辐照度 [W/m²]（如 Sun 1361.0；行星留 0）。
+    #[serde(default)]
+    pub irradiance_1au_w_m2: f64,
+}
+
 impl BodyConfig {
     /// 从 TOML 字符串解析。
     pub fn from_toml_str(s: &str) -> Result<Self, toml::de::Error> {
@@ -226,6 +250,10 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: Some(BodyThermalConfig {
+                irradiance_1au_w_m2: 1361.0,
+                ..Default::default()
+            }),
             color: [1.0, 0.95, 0.4, 1.0],
             min_render_radius: 1.2,
             dynamics: true,
@@ -249,6 +277,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.9, 0.8, 0.7, 1.0],
             min_render_radius: 0.2,
             dynamics: true,
@@ -272,6 +301,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.9, 0.6, 1.0],
             min_render_radius: 0.25,
             dynamics: true,
@@ -318,6 +348,13 @@ impl BodyConfig {
                 gamma: 1.4,
                 alt_limit: 200e3,
             }),
+            thermal: Some(BodyThermalConfig {
+                albedo: 0.30,
+                ir_flux_w_m2: 237.0,
+                sutton_graves_k: 1.7415e-4,
+                solar_atm_atten_per_pa: 3.63e-6,
+                irradiance_1au_w_m2: 0.0,
+            }),
             color: [0.3, 0.6, 1.0, 1.0],
             min_render_radius: 0.27,
             dynamics: true,
@@ -354,6 +391,7 @@ impl BodyConfig {
                 cutoff: 10,
             }),
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.4, 0.2, 1.0],
             min_render_radius: 0.22,
             dynamics: true,
@@ -389,6 +427,7 @@ impl BodyConfig {
                 values: vec![0.01475], // J2 only
             }),
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.85, 0.6, 1.0],
             min_render_radius: 0.6,
             dynamics: true,
@@ -412,6 +451,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.95, 0.7, 1.0],
             min_render_radius: 0.55,
             dynamics: true,
@@ -435,6 +475,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.5, 0.9, 1.0, 1.0],
             min_render_radius: 0.4,
             dynamics: true,
@@ -458,6 +499,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.3, 0.5, 1.0, 1.0],
             min_render_radius: 0.4,
             dynamics: true,
@@ -493,6 +535,7 @@ impl BodyConfig {
                 cutoff: 10,
             }),
             atmosphere: None,
+            thermal: None,
             color: [0.7, 0.7, 0.7, 1.0],
             min_render_radius: 0.08,
             dynamics: true,
@@ -513,6 +556,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.9, 0.8, 0.3, 1.0],
             min_render_radius: 0.06,
             dynamics: true,
@@ -533,6 +577,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.8, 0.7, 0.5, 1.0],
             min_render_radius: 0.05,
             dynamics: true,
@@ -553,6 +598,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.6, 0.6, 0.6, 1.0],
             min_render_radius: 0.07,
             dynamics: true,
@@ -573,6 +619,7 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.4, 0.4, 0.4, 1.0],
             min_render_radius: 0.06,
             dynamics: true,

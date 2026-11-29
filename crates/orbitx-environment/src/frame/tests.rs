@@ -16,6 +16,7 @@ fn earth_at(pos: Vec3, dynamics: bool) -> CelestialBody {
         rotation_enabled: false,
         gravity: GravityModel::PointMass,
         atmosphere: None,
+        thermal: None,
         color: [1.0; 4],
         radius_m: 6.371e6,
         min_render_radius: 0.2,

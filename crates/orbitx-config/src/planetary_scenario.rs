@@ -112,6 +112,25 @@ mod tests {
         assert_eq!(scn.bodies.len(), 2);
         assert!(scn.bodies.iter().any(|b| b.name == "Sun" && !b.dynamics));
         assert!(scn.bodies.iter().any(|b| b.name == "Earth" && b.dynamics));
+        let earth_th = scn
+            .bodies
+            .iter()
+            .find(|b| b.name == "Earth")
+            .unwrap()
+            .thermal
+            .expect("Earth 应配 [bodies.thermal]");
+        assert!((earth_th.albedo - 0.30).abs() < 1e-12);
+        assert!((earth_th.ir_flux_w_m2 - 237.0).abs() < 1e-12);
+        assert!((earth_th.sutton_graves_k - 1.7415e-4).abs() < 1e-12);
+        assert!((earth_th.solar_atm_atten_per_pa - 3.63e-6).abs() < 1e-12);
+        let sun_th = scn
+            .bodies
+            .iter()
+            .find(|b| b.name == "Sun")
+            .unwrap()
+            .thermal
+            .expect("Sun 应配 [bodies.thermal]");
+        assert!((sun_th.irradiance_1au_w_m2 - 1361.0).abs() < 1e-12);
     }
 
     /// 多个候选根时命中第一个存在的旁路文件，不落到后面的编译期预设。
