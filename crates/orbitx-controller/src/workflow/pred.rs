@@ -43,6 +43,8 @@ pub const KNOWN_KINDS: &[&str] = &[
     "tvc_pitch",
     "tvc_yaw",
     "throttle",
+    "skin_temp",
+    "load_factor",
 ];
 
 /// 单条谓词（图 `terms[]` 元素；线性 `transition` 同形）。
@@ -83,6 +85,8 @@ pub fn measure(kind: &str, slice: &Slice, time: f64, stage: &str) -> Option<f64>
         "mach" => Some(f.env.mach),
         "density" => Some(f.env.density),
         "dynamic_pressure" => Some(f.env.dynamic_pressure),
+        "skin_temp" => Some(f.skin_temp_k),
+        "load_factor" => Some(f.env.load_factor),
         "static_pressure" => Some(f.env.pressure),
         "pitch" => Some(f.pitch),
         "yaw" => Some(f.yaw),

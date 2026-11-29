@@ -45,7 +45,7 @@ pub use rcs::{
 };
 pub use stage::{
     cylinder_inertia, default_chord_dir, default_rocket_cd_mach, LiftingSurfaceSpec, StageSpec,
-    TankSpec, ThrusterSpec, PMI_UNDEF,
+    StructuralSpec, TankSpec, ThrusterSpec, PMI_UNDEF,
 };
 pub use supervessel::{rel_docking_pos, SubVesselData};
 pub use telemetry::{

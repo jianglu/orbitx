@@ -180,6 +180,19 @@ pub struct StageGeometry {
 }
 
 /// 火箭级的静态参数，用于初始化 Vessel。
+/// 结构承载能力限值（投影端逐维聚合；判据见 `docs/STRUCTURAL_FAILURE.md`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StructuralSpec {
+    /// 动压失效阈值 [Pa]（瞬时判据）。
+    pub max_dynamic_pressure_pa: f64,
+    /// 蒙皮温度失效阈值 [K]（累积判据，热失效）。
+    pub max_temp_k: f64,
+    /// 过载失效阈值（承载极限加速度）[m/s²]（瞬时判据）。
+    pub max_load_accel_mps2: f64,
+    /// 触地 Δv 失效阈值 [m/s]（事件累积判据；目录撞击速度门限逐维 min）。
+    pub max_touchdown_dv_mps: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StageSpec {
     pub name: &'static str,
@@ -210,6 +223,8 @@ pub struct StageSpec {
     /// 升力面；非空时启用火箭气动路径。
     pub lifting_surfaces: Vec<LiftingSurfaceSpec>,
     pub docks: Option<Vec<DockPort>>,
+    /// 结构承载能力；`None` = 不判定，行为与既有版本逐位一致。
+    pub structural: Option<StructuralSpec>,
 }
 
 impl StageSpec {

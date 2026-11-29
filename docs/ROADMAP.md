@@ -617,6 +617,12 @@ runtime smoke 正常启动。**
 - 独立体代理几何；宽相 \(d \le L_a/2 + L_b/2\)；可选分离冲量（仅防撞 clearance）。
 - **羽流撞击：待实现，本期不做。**
 
+### P5.4 结构失效与解体 ✅（PLAN_2）
+- 四维判据（动压/过载/热失效/触地 Δv，确定性阈值）+ 链式逐级爆炸（0.3s/级）
+- 热模型：Sutton–Graves + 集总蒙皮温度（`dynamics/thermal.rs` 纯函数）
+- 投影聚合：sim.toml `[stages.structural]`（承载极限/遮蔽规则）
+- 权威：[`docs/STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md)
+
 ### P5.3 数值移植剩余（可选，并行）
 - 原 P1.4b–e：对称分裂、SoftDock、Attachment、Isp 气压修正、组合体气动随 dock 树等（仍属 Orbiter Vessel 覆盖率，不阻塞 Runtime 骨架）。
 

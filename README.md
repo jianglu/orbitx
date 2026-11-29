@@ -131,6 +131,7 @@ P4 Controller→Runtime→Zenoh→environment→Godot  🟡 P4.1–P4.5 ✅
 P6.1 FlightRecorder（recorder 格式库 + runtime 落盘 + flightplayer 查询服务）  ✅
 P6.2 Recorder MCP / 回放 UI  🔲
 P5 共用高程地表 + 近距级间碰撞  🔲（羽流撞击本期不做）
+P5.4 结构失效与解体（PLAN_2）  ✅（[`docs/STRUCTURAL_FAILURE.md`](docs/STRUCTURAL_FAILURE.md)）
 ```
 
 ## Building

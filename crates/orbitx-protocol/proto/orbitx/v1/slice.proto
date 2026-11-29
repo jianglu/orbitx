@@ -71,6 +71,20 @@ message Slice {
   // 本拍是否有引导型姿态目标（TargetMode 驱动发令）。false = 纯直驱程序 /
   // 手动 / 线性工作流——HUD 依此显示「无目标」，不把 pitch_target=0 当竖直目标。
   bool has_attitude_target = 57;
+  // 爆炸事件队列（PLAN_2 结构解体；TTL 语义同 separated_events，消费端去重）。
+  repeated ExplosionEvent explosion_events = 58;
+}
+
+// 单次爆炸事件（PLAN_2 结构解体）：一级 destroyed + VFX 触发。
+message ExplosionEvent {
+  // 事件产生物理步的时间戳 [ms]（sim_t 口径）。
+  uint64 born_t_ms = 1;
+  // 爆炸 vessel 下标（Assembly.vessels 下标口径）。
+  uint32 vessel = 2;
+  // 爆炸时刻 vessel 质心惯性位置 [m]（VFX 定位兜底）。
+  double pos_x = 3;
+  double pos_y = 4;
+  double pos_z = 5;
 }
 
 // 单次分离事件（队列元素）：一次 undock 拆走的 vessel 集合。
@@ -133,6 +147,8 @@ message FocusTelem {
   // COMPETITION_RULES.md §6「惯性地心速」）。proto3 缺省 0 = 旧 runtime
   // 未填，消费端按 0 显示（兼容缺省，非哨兵）。
   double speed_inertial = 43;
+  // 蒙皮温度 [K]（PLAN_2 集总热模型状态；谓词 skin_temp 数据源）。
+  double skin_temp_k = 44;
 }
 
 message EnvTelem {

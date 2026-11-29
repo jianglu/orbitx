@@ -29,6 +29,7 @@ pub mod pines;
 pub mod propulsion;
 pub mod rigidbody;
 pub mod rotation;
+pub mod thermal;
 
 pub use gravity::{gacc_nbody, jcoeff_perturbation, single_gacc, GravBody};
 pub use integrator::{

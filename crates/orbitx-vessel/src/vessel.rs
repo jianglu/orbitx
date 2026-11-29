@@ -6,8 +6,8 @@ use crate::dock::DockPort;
 use crate::fuel::{parallel_axis_diag, PropellantTank};
 use crate::rcs::ThrusterGroup;
 use crate::stage::{
-    default_chord_dir, default_pmi, LiftingSurfaceSpec, StageGeometry, StageSpec, TankSpec,
-    ThrusterSpec,
+    default_chord_dir, default_pmi, LiftingSurfaceSpec, StageGeometry, StageSpec, StructuralSpec,
+    TankSpec, ThrusterSpec,
 };
 use crate::thruster::Thruster;
 use crate::touchdown::TouchdownVertex;
@@ -53,6 +53,14 @@ pub struct Vessel {
     pub detached: bool,
     /// 上层判定坠毁后置位；步进将跳过该船（独立体）或含该船的主组合体。
     pub crashed: bool,
+    /// 空中解体损毁（区别于 `crashed` 触地冻结）：碎片切断推进/控制、
+    /// 继续弹道积分、不再参与失效判定；触地走 detached 坠毁转 `crashed`。
+    pub destroyed: bool,
+    /// 结构承载能力（PLAN_2；`None` = 不判定）。
+    pub structural: Option<StructuralSpec>,
+    /// 蒙皮温度 [K]（集总热模型状态，`thermal.rs` 积分；热失效判据输入）。
+    /// 初值 = 台面标准环境温 288.15 K。
+    pub skin_temp_k: f64,
     pub flin_add: Vec3,
     pub amom_add: Vec3,
     pub airfoils: Vec<Airfoil>,
@@ -122,6 +130,9 @@ impl Vessel {
             docks: spec.make_docks(),
             detached: false,
             crashed: false,
+            destroyed: false,
+            structural: spec.structural,
+            skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
             airfoils: Vec::new(),
@@ -438,6 +449,12 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
         cn_alpha: cfg.cn_alpha,
         lifting_surfaces,
         docks,
+        structural: cfg.structural.clone().map(|s| StructuralSpec {
+            max_dynamic_pressure_pa: s.max_dynamic_pressure_pa,
+            max_temp_k: s.max_temp_k,
+            max_load_accel_mps2: s.max_load_accel_mps2,
+            max_touchdown_dv_mps: s.max_touchdown_dv_mps,
+        }),
     }
 }
 

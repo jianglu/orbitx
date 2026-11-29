@@ -231,6 +231,26 @@ pub struct StageConfig {
     /// 自定义对接口列表。缺省则运行时按 `length` 生成顶/底口。
     #[serde(default)]
     pub docks: Option<Vec<DockConfig>>,
+    /// 结构承载能力（PLAN_2 / docs/STRUCTURAL_FAILURE.md）。缺省 = 不判定，
+    /// 现有行为逐位不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural: Option<StructuralLimits>,
+}
+
+/// 结构承载能力限值（投影端按级内零件逐维聚合；判据见
+/// `docs/STRUCTURAL_FAILURE.md`）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StructuralLimits {
+    /// 动压失效阈值 [Pa]（瞬时判据）。
+    pub max_dynamic_pressure_pa: f64,
+    /// 蒙皮温度失效阈值 [K]（累积判据，热失效）。
+    pub max_temp_k: f64,
+    /// 过载失效阈值（承载极限加速度）[m/s²]（瞬时判据；
+    /// = min_i(max_load_n_i / m_supported_i)，载荷路径语义）。
+    pub max_load_accel_mps2: f64,
+    /// 触地 Δv 失效阈值 [m/s]（事件累积判据；= 目录撞击速度门限
+    /// v_design_i 逐维 min，冲量透传等价形式见文档）。
+    pub max_touchdown_dv_mps: f64,
 }
 
 /// serde 默认：gimbal 轴 = X。

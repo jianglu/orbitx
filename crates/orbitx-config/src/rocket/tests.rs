@@ -64,6 +64,7 @@ fn roundtrip_falcon9() {
                 cn_alpha: None,
                 lifting_surfaces: vec![],
                 docks: None,
+            structural: None,
                 separation_tumble_rad_s: 0.0,
             },
             StageConfig {
@@ -93,6 +94,7 @@ fn roundtrip_falcon9() {
                 cn_alpha: None,
                 lifting_surfaces: vec![],
                 docks: None,
+            structural: None,
                 separation_tumble_rad_s: 0.0,
             },
         ],

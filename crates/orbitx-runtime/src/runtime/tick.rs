@@ -146,6 +146,28 @@ pub fn tick(
         }
     }
 
+    // 5.5 结构失效（PLAN_2）：四维判定 + 触地 Δv + 链式解体调度。
+    // 终局已由其它原因落定时跳过新判定，链队继续走完；首触发写
+    // crash_msg（不即停——链式爆炸走完再暂停，事件随切片 TTL 下发）。
+    {
+        let mut st = std::mem::take(&mut sim.structural);
+        let s_out = st.after_step(
+            &mut sim.asm,
+            sim_t_s,
+            clock.sim_t_ms(),
+            dt,
+            !sim.crash_msg.is_empty() || !sim.landed_msg.is_empty() || !sim.launch_failed_msg.is_empty(),
+        );
+        sim.structural = st;
+        if let Some(cause) = s_out.breakup_cause {
+            let name = sim.asm.active_name().to_string();
+            sim.crash_msg = format!("{name} 结构解体：{cause}");
+        }
+        if s_out.chain_just_emptied {
+            clock.set_paused(true);
+        }
+    }
+
     // 6 环境 → T1
     sim.world.psys.advance(dt / 86_400.0);
     clock.advance_fixed_step();
@@ -327,6 +349,7 @@ pub(crate) fn build_slice(
         separated_vessels: separations.all_vessels(),
         separated_events: separations.telem(clock),
         nose_target: nose_target_body.unwrap_or_default(),
+        explosion_events: sim.structural.telem(),
         launchpad: LaunchpadTelem {
             lat_deg: lat,
             lng_deg: lng,
@@ -652,6 +675,7 @@ pub fn build_focus_telem(
         throttle: visual_throttle(v).0,
         thrust_dir: [thrust_dir.x, thrust_dir.y, thrust_dir.z],
         rot: flatten_mat3(r),
+        skin_temp_k: v.skin_temp_k,
     }
 }
 

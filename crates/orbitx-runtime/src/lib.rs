@@ -14,6 +14,7 @@ pub mod pad;
 pub mod recorder;
 pub mod runtime;
 pub mod session;
+pub mod structural;
 pub mod shutdown;
 pub mod slice;
 pub mod surface_session;

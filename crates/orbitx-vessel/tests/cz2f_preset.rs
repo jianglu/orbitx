@@ -43,8 +43,10 @@ fn long_march_2f_preset_builds_and_undocks_booster() {
                 .sum::<f64>()
         })
         .sum();
+    // PLAN_1：运行时 Thruster 只带真空额定——此处断言真空合计 8×804=6,432 kN；
+    // 海平面合计 5,923.2 kN 由 orbitx-config parse_long_march_2f_preset 锁定。
     assert!(
-        (liftoff_thrust - 5_923_200.0).abs() < 1.0,
+        (liftoff_thrust - 6_432_000.0).abs() < 1.0,
         "liftoff_thrust={liftoff_thrust}"
     );
 

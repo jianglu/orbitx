@@ -95,6 +95,8 @@ Godot (sim-rocket)          orbitx 进程
 
 ---
 
+| **结构失效/解体**（PLAN_2/P5.4） | runtime `structural/` 权威：四维判据（动压/过载/热失效/触地 Δv）+ 链式逐级爆炸；热模型纯函数在 dynamics；无 GPU | 判据见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) |
+
 ## 会话生命周期（概念）
 
 1. 父进程（cli / Godot）**spawn `orbitx-runtime`**（进程级参数：`--drive` / `--zenoh-endpoint` 等）→ 再以**同机** Zenoh 客户端接入。会话配置两种路径：**argv 全量**（cli：启动即构建）或**空载 + zenoh `Configure` 下发**（Godot bridge：runtime 空载 pre-configure 循环等 Configure → 校验通过 `ConfigureAck(ok)` 进会话 / 失败 `ConfigureAck(err)` 保持空载；运行中热更新走 `SessionCmd`；详见 [`RUNTIME.md`](RUNTIME.md)「空载启动与 Configure」）。  

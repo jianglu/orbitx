@@ -1,0 +1,433 @@
+//! 结构失效判定与链式解体调度（PLAN_2 / `docs/STRUCTURAL_FAILURE.md`）。
+//!
+//! 职责边界：限值对比与调度在此（runtime）；物理公式（热模型）在
+//! `orbitx-dynamics::thermal` 纯函数；状态在 `Vessel`（skin_temp_k/destroyed）。
+//!
+//! 四维度判定（每 Vessel 独立，任一超限触发该级失效；无 `[stages.structural]`
+//! 段的级不判定）：
+//! 1. 动压：`diagnostics.dynamic_pressure > max_dynamic_pressure_pa`（瞬时）
+//! 2. 过载：`load_factor × G0 > max_load_accel_mps2`（瞬时；非引力加速度）
+//! 3. 热失效：`skin_temp_k > max_temp_k`（累积；集总蒙皮积分，空速口径）
+//! 4. 触地 Δv：接触事件累积速度变化 > `max_touchdown_dv_mps`（事件累积，
+//!    主簇级；结构透传冲量 m_above×Δv vs J_cap 的等价形式，免重力污染——
+//!    静置/台架保持 Δv≈0 永不触发）
+//!
+//! 解体表现（用户裁定）：失效级 t₀ 起沿 dock 图邻接 BFS 逐级
+//! `CHAIN_DELAY_S` 依次爆炸（`ExplosionEventTelem` + destroyed +
+//! 切断推进 + undock 拆出主簇），碎片弹道飞行、不再参与判定，触地走
+//! 现有 detached 坠毁。首触发写 `crash_msg`（终局门禁），链队空后暂停。
+
+use orbitx_protocol::mem::ExplosionEventTelem;
+use orbitx_vessel::{Assembly, G0};
+
+use crate::session::SimBundle;
+
+/// 链式逐级爆炸间隔 [s]。
+pub const CHAIN_DELAY_S: f64 = 0.3;
+/// 爆炸脱离速度系数：`separation_impulse × K`（PLAN_2 常量）。
+pub const EXPLOSION_SEP_MULT: f64 = 8.0;
+/// 爆炸事件 TTL 窗口 [ms]（切片重发，消费端按 (born_t_ms, vessel) 去重）。
+const EVENT_TTL_MS: u64 = 1_500;
+
+/// 结构失效模块跨步状态（`SimBundle.structural`）。
+#[derive(Debug, Default)]
+pub struct StructuralState {
+    /// 触地事件累积 Δv [m/s]（主簇；接触沿重置）。
+    episode_dv: f64,
+    /// 上一步主簇速度（Δv 逐步差分；None=首步）。
+    prev_vel: Option<orbitx_math::Vec3>,
+    /// 上一步主簇是否接触。
+    prev_in_contact: bool,
+    /// 链式解体队列：(vessel 下标, 到期 sim_t [s])。BFS 序，origin 因子 0。
+    chain_queue: Vec<(usize, f64)>,
+    /// 未过期爆炸事件（切片 TTL 重发）。
+    events: Vec<ExplosionEventTelem>,
+}
+
+/// 单步产出。
+#[derive(Debug, Default)]
+pub struct StructuralOutcome {
+    /// 本步新触发的解体原因（首个；tick 写 `crash_msg`）。
+    pub breakup_cause: Option<String>,
+    /// 链队本步排空（tick 据此暂停）。
+    pub chain_just_emptied: bool,
+}
+
+impl StructuralState {
+    /// 切片用未过期爆炸事件快照（TTL 重发）。
+    pub fn telem(&self) -> Vec<ExplosionEventTelem> {
+        self.events.clone()
+    }
+
+    /// 步后判定与调度。`terminal_already` = 终局已由其它原因落定（跳过新
+    /// 判定，链队继续走完）。
+    pub fn after_step(
+        &mut self,
+        asm: &mut Assembly,
+        sim_t_s: f64,
+        sim_t_ms: u64,
+        dt: f64,
+        terminal_already: bool,
+    ) -> StructuralOutcome {
+        let mut out = StructuralOutcome::default();
+
+        // 0) 爆炸事件 TTL 修剪
+        self.events
+            .retain(|e| sim_t_ms.saturating_sub(e.born_t_ms) <= EVENT_TTL_MS);
+
+        // 1) 链式队列到期爆炸
+        let mut due: Vec<usize> = Vec::new();
+        let mut remaining: Vec<(usize, f64)> = Vec::new();
+        for &(vi, t_due) in &self.chain_queue {
+            if sim_t_s >= t_due {
+                due.push(vi);
+            } else {
+                remaining.push((vi, t_due));
+            }
+        }
+        self.chain_queue = remaining;
+        for vi in due {
+            self.explode_one(asm, vi, sim_t_ms);
+        }
+        if !self.chain_queue.is_empty() {
+            // 链未走完：跳过新判定（整船已在解体中）
+            return out;
+        }
+        // 2) 蒙皮温度积分（空速口径：与气动路径同源，q=½ρ·v_air² 反推）
+        for v in &mut asm.vessels {
+            let Some(lim) = v.structural else { continue };
+            let _ = lim;
+            if v.destroyed || v.crashed {
+                continue;
+            }
+            let rho = v.diagnostics.density;
+            let airspeed = if rho > 1e-12 {
+                (2.0 * v.diagnostics.dynamic_pressure / rho).sqrt()
+            } else {
+                0.0
+            };
+            let q_dot = orbitx_dynamics::thermal::stagnation_heat_flux_w_m2(
+                rho, v.radius, airspeed,
+            );
+            v.skin_temp_k =
+                orbitx_dynamics::thermal::advance_skin_temp_k(v.skin_temp_k, q_dot, dt);
+        }
+
+        // 3) 瞬时/累积维度判定（detached 碎片同样判定——再入解体物理成立）
+        if !terminal_already {
+            let mut triggered: Option<(usize, &'static str)> = None;
+            for (vi, v) in asm.vessels.iter().enumerate() {
+                let Some(lim) = v.structural else { continue };
+                if v.destroyed || v.crashed {
+                    continue;
+                }
+                if v.diagnostics.dynamic_pressure > lim.max_dynamic_pressure_pa {
+                    triggered = Some((vi, "动压超限"));
+                    break;
+                }
+                if v.diagnostics.load_factor * G0 > lim.max_load_accel_mps2 {
+                    triggered = Some((vi, "过载超限"));
+                    break;
+                }
+                if v.skin_temp_k > lim.max_temp_k {
+                    triggered = Some((vi, "热失效（蒙皮温度超限）"));
+                    break;
+                }
+            }
+            // 4) 触地 Δv（主簇级；事件沿 + 逐步速度差累积）
+            let in_contact = asm.last_surface_contact.in_contact;
+            let vel = asm.state.vel;
+            if in_contact && !self.prev_in_contact {
+                self.episode_dv = 0.0; // 事件起点
+            }
+            if in_contact {
+                if let Some(pv) = self.prev_vel {
+                    self.episode_dv += (vel - pv).length();
+                }
+                if triggered.is_none() {
+                    if let Some((vi, lim)) = asm.vessels.iter().enumerate().find_map(|(vi, v)| {
+                        v.structural
+                            .as_ref()
+                            .filter(|_| !v.destroyed && !v.crashed)
+                            .map(|l| (vi, l.max_touchdown_dv_mps))
+                    }) {
+                        if self.episode_dv > lim {
+                            triggered = Some((vi, "触地冲击超限"));
+                        }
+                    }
+                }
+            }
+            self.prev_in_contact = in_contact;
+            self.prev_vel = Some(vel);
+
+            // 5) 触发 → 链式调度（BFS 全图）
+            if let Some((origin, cause)) = triggered {
+                self.schedule_chain(asm, origin, sim_t_s);
+                self.explode_one(asm, origin, sim_t_ms);
+                out.breakup_cause = Some(cause.to_string());
+                if self.chain_queue.is_empty() {
+                    out.chain_just_emptied = true;
+                }
+                return out;
+            }
+        }
+
+        out.chain_just_emptied = !self.events.is_empty() && self.chain_queue.is_empty();
+        out
+    }
+
+    /// dock 图 BFS 调度全船链式爆炸（origin 因子 0）。
+    fn schedule_chain(&mut self, asm: &Assembly, origin: usize, sim_t_s: f64) {
+        let n = asm.vessels.len();
+        let mut order = vec![origin];
+        let mut visited = vec![false; n];
+        visited[origin] = true;
+        let mut i = 0;
+        while i < order.len() {
+            let vi = order[i];
+            i += 1;
+            for (uj, u) in asm.vessels.iter().enumerate() {
+                if visited[uj] || u.destroyed {
+                    continue;
+                }
+                let adjacent = u.docks.iter().any(|d| {
+                    d.connected_to.is_some_and(|(mate, _)| {
+                        asm.vessels.iter().position(|v| v.id == mate) == Some(vi)
+                    })
+                }) || asm.vessels[vi].docks.iter().any(|d| {
+                    d.connected_to
+                        .is_some_and(|(mate, _)| asm.vessels.iter().position(|v| v.id == mate) == Some(uj))
+                });
+                if adjacent {
+                    visited[uj] = true;
+                    order.push(uj);
+                }
+            }
+        }
+        self.chain_queue = order
+            .into_iter()
+            .enumerate()
+            .map(|(k, vi)| (vi, sim_t_s + k as f64 * CHAIN_DELAY_S))
+            .collect();
+    }
+
+    /// 单级爆炸：destroyed + 切断推进 + 拆出主簇 + 事件入队。
+    fn explode_one(&mut self, asm: &mut Assembly, vi: usize, sim_t_ms: u64) {
+        if vi >= asm.vessels.len() || asm.vessels[vi].destroyed {
+            return;
+        }
+        let pos = {
+            let v = &asm.vessels[vi];
+            [v.state.pos.x, v.state.pos.y, v.state.pos.z]
+        };
+        {
+            let x = &mut asm.vessels[vi];
+            x.destroyed = true;
+            for t in &mut x.thrusters {
+                t.level = 0.0;
+                t.level_cmd = 0.0;
+            }
+        }
+        self.events.push(ExplosionEventTelem {
+            born_t_ms: sim_t_ms,
+            vessel: vi as u32,
+            pos,
+        });
+        // 拆出主簇：反复 undock 该船任一已对口（keep=active 侧，分支逐个
+        // 脱离）；vi 自身成为独立碎片（active 根爆炸时为主簇单船，弹道续飞）。
+        let mut guard = 0;
+        while guard < 16 {
+            guard += 1;
+            if asm.vessels[vi].detached {
+                break;
+            }
+            let vid = asm.vessels[vi].id;
+            let Some(port) = asm
+                .vessels[vi]
+                .docks
+                .iter()
+                .position(|d| d.connected_to.is_some())
+            else {
+                break;
+            };
+            let vsep = asm.vessels[vi].separation_impulse * EXPLOSION_SEP_MULT;
+            asm.undock(vid, port, vsep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbitx_math::StateVectors;
+use orbitx_vessel::{StageSpec, StructuralSpec};
+
+    fn stage_spec(name: &str, structural: Option<StructuralSpec>) -> StageSpec {
+        StageSpec {
+            name: Box::leak(name.to_string().into_boxed_str()),
+            dry_mass: 1000.0,
+            length: 10.0,
+            radius: 1.0,
+            separation_impulse: 2.0,
+            structural,
+            ..Default::default()
+        }
+    }
+
+    fn limits(dv: f64) -> StructuralSpec {
+        StructuralSpec {
+            max_dynamic_pressure_pa: 55_000.0,
+            max_temp_k: 500.0,
+            max_load_accel_mps2: 80.0,
+            max_touchdown_dv_mps: dv,
+        }
+    }
+
+    /// 两级串联（0 顶口 ↔ 1 底口），主簇静止。
+    fn two_stage_asm(limits01: Option<StructuralSpec>, limits1: Option<StructuralSpec>) -> Assembly {
+        let mut s0 = stage_spec("S1", limits01);
+        s0.docks = None; // from_spec 自动生成顶/底口
+        let s1 = stage_spec("S2", limits1);
+        Assembly::with_dock_links(&[s0, s1], StateVectors::default(), &[(0, 1, 1, 0)])
+    }
+
+    #[test]
+    fn pad_hold_contact_never_triggers() {
+        // 台架静置：in_contact=true、速度恒 0 → Δv 累积恒 0，永不触发
+        let mut asm = two_stage_asm(Some(limits(5.0)), Some(limits(5.0)));
+        asm.last_surface_contact.in_contact = true;
+        let mut st = StructuralState::default();
+        for k in 0..1_000u64 {
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            assert!(out.breakup_cause.is_none(), "台架静置不应触发解体");
+        }
+    }
+
+    #[test]
+    fn touchdown_dv_triggers_on_hard_contact() {
+        // 触地：每步速度变化 2 m/s（剧烈减速），阈值 5 → 3 步内触发
+        let mut asm = two_stage_asm(Some(limits(5.0)), Some(limits(5.0)));
+        asm.last_surface_contact.in_contact = true;
+        let mut st = StructuralState::default();
+        let mut cause = None;
+        for k in 0..20u64 {
+            // 模拟每步 2 m/s 的减速（沿 -Y）
+            asm.state.vel = orbitx_math::Vec3::new(0.0, -(k as f64) * 2.0, 0.0);
+            for v in &mut asm.vessels {
+                v.state.vel = asm.state.vel;
+            }
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            if let Some(c) = out.breakup_cause {
+                cause = Some(c);
+                break;
+            }
+        }
+        assert_eq!(cause.as_deref(), Some("触地冲击超限"));
+    }
+
+    #[test]
+    fn soft_touchdown_below_limit_survives() {
+        // 软着陆：总 Δv 4 m/s（每步 0.5 × 8 步后静止）< 阈值 5 → 不触发
+        let mut asm = two_stage_asm(Some(limits(5.0)), Some(limits(5.0)));
+        asm.last_surface_contact.in_contact = true;
+        let mut st = StructuralState::default();
+        for k in 0..50u64 {
+            let dv_step = if k < 8 { 0.5 } else { 0.0 };
+            asm.state.vel = orbitx_math::Vec3::new(0.0, -(8.0 - (k as f64).min(8.0) * 0.5), 0.0);
+            for v in &mut asm.vessels {
+                v.state.vel = asm.state.vel;
+            }
+            let _ = dv_step;
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            assert!(out.breakup_cause.is_none(), "4 m/s 软着陆不应触发");
+        }
+    }
+
+    #[test]
+    fn dynamic_pressure_criterion_triggers() {
+        let mut asm = two_stage_asm(Some(limits(5.0)), None);
+        asm.vessels[0].diagnostics.dynamic_pressure = 60_000.0; // > 55,000
+        let mut st = StructuralState::default();
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false);
+        assert_eq!(out.breakup_cause.as_deref(), Some("动压超限"));
+    }
+
+    #[test]
+    fn thermal_criterion_triggers_after_integration() {
+        // 蒙皮温度由积分推高：再入量级热流（ρ·v 空速合成 ~7.9e5 W/m²）
+        let mut asm = two_stage_asm(Some(limits(5.0)), None);
+        asm.vessels[0].diagnostics.density = 2.0e-4;
+        asm.vessels[0].diagnostics.dynamic_pressure = 0.5 * 2.0e-4 * 7800.0_f64.powi(2);
+        let mut st = StructuralState::default();
+        let mut cause = None;
+        for k in 0..10_000u64 {
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            if let Some(c) = out.breakup_cause {
+                cause = Some(c);
+                break;
+            }
+        }
+        assert_eq!(cause.as_deref(), Some("热失效（蒙皮温度超限）"));
+    }
+
+    #[test]
+    fn no_structural_segment_means_no_judgment() {
+        // 无 structural 段：动压/温度再高也不判定、不积分
+        let mut asm = two_stage_asm(None, None);
+        asm.vessels[0].diagnostics.dynamic_pressure = 1e9;
+        asm.vessels[0].skin_temp_k = 10_000.0;
+        asm.last_surface_contact.in_contact = true;
+        let mut st = StructuralState::default();
+        for k in 0..100u64 {
+            let out = st.after_step(&mut asm, k as f64 * 0.02, k * 20, 0.02, false);
+            assert!(out.breakup_cause.is_none());
+        }
+        assert!(asm.vessels[0].skin_temp_k >= 10_000.0 - 1e-6, "未配置级不积分");
+    }
+
+    #[test]
+    fn chain_explosion_order_and_destroyed_flags() {
+        // 三级串联：中段失效 → BFS 链 [1, 0, 2]，0.3s 间隔依次 destroyed
+        let mut s0 = stage_spec("A", Some(limits(5.0)));
+        let mut s1 = stage_spec("B", Some(limits(5.0)));
+        let mut s2 = stage_spec("C", Some(limits(5.0)));
+        s0.docks = None;
+        s1.docks = None;
+        s2.docks = None;
+        let mut asm = Assembly::with_dock_links(&[s0, s1, s2], StateVectors::default(), &[
+            (0, 1, 1, 0),
+            (1, 1, 2, 0),
+        ]);
+        // 中段过载超限触发
+        asm.vessels[1].diagnostics.load_factor = 80.0 / 9.80665 + 1.0;
+        let mut st = StructuralState::default();
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, false);
+        assert_eq!(out.breakup_cause.as_deref(), Some("过载超限"));
+        assert!(asm.vessels[1].destroyed, "origin 即刻爆炸");
+        assert!(!asm.vessels[0].destroyed && !asm.vessels[2].destroyed);
+        assert_eq!(st.events.len(), 1, "首爆事件已入队");
+        assert_eq!(st.chain_queue.len(), 3, "全链已调度（origin 条目下一步无害弹出）");
+
+        // +0.3s：k=1 级到期（A 爆炸），链未空
+        let _ = st.after_step(&mut asm, 0.3, 300, 0.02, false);
+        assert!(asm.vessels[0].destroyed);
+        assert!(!asm.vessels[2].destroyed, "C 级 k=2 应在 0.6s");
+        // +0.6s：k=2 级到期，链空
+        let out = st.after_step(&mut asm, 0.6, 600, 0.02, false);
+        assert!(out.chain_just_emptied, "链队排空应报告暂停时机");
+        assert!(asm.vessels[2].destroyed);
+        assert_eq!(st.events.len(), 3);
+        assert!(asm.vessels[0].thrusters.iter().all(|t| t.level == 0.0), "切断推进");
+    }
+
+    #[test]
+    fn terminal_already_skips_new_criteria_but_chain_continues() {
+        let mut asm = two_stage_asm(Some(limits(5.0)), None);
+        asm.vessels[0].diagnostics.dynamic_pressure = 1e6;
+        let mut st = StructuralState::default();
+        let out = st.after_step(&mut asm, 0.0, 0, 0.02, true);
+        assert!(out.breakup_cause.is_none(), "终局已定不再判定");
+        assert!(!asm.vessels[0].destroyed);
+        assert_eq!(st.chain_queue.len(), 0);
+    }
+}

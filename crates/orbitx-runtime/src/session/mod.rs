@@ -80,6 +80,8 @@ pub struct SimBundle {
     pub acc_tracker: SpeedDiffTracker,
     /// P5.1：可选地表会话（由 `--surface-package` 打开）。
     pub surface: Option<crate::surface_session::SurfaceSession>,
+    /// PLAN_2 结构失效模块跨步状态（判定/触地 Δv/链式队列/爆炸事件）。
+    pub structural: crate::structural::StructuralState,
 }
 
 impl SimBundle {
@@ -408,6 +410,7 @@ pub fn build_sim_bundle(
 
     Ok(SimBundle {
         asm,
+        structural: Default::default(),
         control,
         world: World::new(
             psys,

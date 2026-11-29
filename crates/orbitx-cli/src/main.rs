@@ -290,6 +290,8 @@ struct AppState {
     last_auto_sep_step: u64,
     /// 着陆成功/发射失败终局已由 CLI 发送过 Pause（一次性守卫）。
     outcome_pause_sent: bool,
+    /// 已展示的爆炸事件（born_t_ms, vessel）去重哨兵。
+    seen_explosions: std::collections::HashSet<(u64, u32)>,
 }
 
 impl AppState {
@@ -304,6 +306,7 @@ impl AppState {
             exit: false,
             last_auto_sep_step: 0,
             outcome_pause_sent: false,
+            seen_explosions: std::collections::HashSet::new(),
         }
     }
 
@@ -330,6 +333,16 @@ async fn drain_slices(
     while let Ok(Some(sample)) = sub.try_recv() {
         let bytes = sample.payload().to_bytes();
         if let Ok(s) = decode_slice(&bytes) {
+            // PLAN_2 爆炸事件日志行（CLI 最小展示；按 (born_t_ms, vessel) 去重）
+            for ev in &s.explosion_events {
+                let key = (ev.born_t_ms, ev.vessel);
+                if state.seen_explosions.insert(key) {
+                    eprintln!(
+                        "[爆炸] vessel #{} t={}ms",
+                        ev.vessel, ev.born_t_ms
+                    );
+                }
+            }
             state.slice = s;
             state.focus.clamp(state.slice.detached.len());
             state.gravity_turn = state.slice.gravity_turn;

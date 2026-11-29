@@ -77,6 +77,10 @@ pub struct Slice {
     /// planet_rot 变体固系后合成 HUD 目标鼻向。
     #[serde(default)]
     pub nose_target: Vec<f64>,
+    /// 爆炸事件队列（PLAN_2 结构解体；TTL 语义与 separated_events 一致：
+    /// 窗口内每片重发、消费端去重）。
+    #[serde(default)]
+    pub explosion_events: Vec<ExplosionEventTelem>,
 }
 
 /// 单次分离事件遥测（TTL 队列快照元素，P45 拆级视觉权威通道）。
@@ -86,6 +90,17 @@ pub struct SeparationEventTelem {
     pub born_t_ms: u64,
     /// 被拆走的 vessel 下标（`Assembly.vessels` 下标口径）。
     pub vessels: Vec<u32>,
+}
+
+/// 单次爆炸事件遥测（PLAN_2 结构解体）：一次爆炸 = 一级 destroyed + VFX 触发。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExplosionEventTelem {
+    /// 事件产生物理步的时间戳 [ms]（sim_t 口径）。
+    pub born_t_ms: u64,
+    /// 爆炸 vessel 下标（`Assembly.vessels` 下标口径）。
+    pub vessel: u32,
+    /// 爆炸时刻 vessel 质心惯性位置 [m]（VFX 定位兜底：detached 节点可能已重建）。
+    pub pos: [f64; 3],
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,6 +152,9 @@ pub struct FocusTelem {
     /// 体轴→惯性，行主序 9。
     #[serde(default)]
     pub rot: [f64; 9],
+    /// 蒙皮温度 [K]（PLAN_2 集总热模型状态；谓词 `skin_temp` 数据源）。
+    #[serde(default)]
+    pub skin_temp_k: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,6 +231,16 @@ pub struct AttitudeTelem {
     pub gimbal_yaw: f64,
 }
 
+fn explosion_to_proto(e: &ExplosionEventTelem) -> crate::ExplosionEvent {
+    crate::ExplosionEvent {
+        born_t_ms: e.born_t_ms,
+        vessel: e.vessel,
+        pos_x: e.pos[0],
+        pos_y: e.pos[1],
+        pos_z: e.pos[2],
+    }
+}
+
 fn focus_to_proto(f: &FocusTelem) -> crate::FocusTelem {
     crate::FocusTelem {
         is_primary: f.is_primary,
@@ -263,6 +291,7 @@ fn focus_to_proto(f: &FocusTelem) -> crate::FocusTelem {
         throttle: f.throttle,
         thrust_dir: f.thrust_dir.to_vec(),
         rot: f.rot.to_vec(),
+        skin_temp_k: f.skin_temp_k,
     }
 }
 
@@ -380,6 +409,7 @@ impl Slice {
                 })
                 .collect(),
             nose_target: self.nose_target.clone(),
+            explosion_events: self.explosion_events.iter().map(explosion_to_proto).collect(),
         }
     }
 }
