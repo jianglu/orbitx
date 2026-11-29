@@ -21,8 +21,9 @@ pub const LAND_THRUST_EPS_N: f64 = 1.0;
 /// 法向接触力超过 `k × 重量` 即坠毁。
 pub const CRASH_FORCE_WEIGHT_MULT: f64 = 5.0;
 
-/// 穿透深度超过此值（|penetration|）即坠毁 [m]。
-pub const CRASH_MAX_PENETRATION_M: f64 = 0.5;
+/// 穿透深度超过此值（|penetration|）即坠毁 [m]（约 4× 默认触点静态下沉
+/// mg/k = 0.163 m @ k=60m；兼顾倾斜触地余量与视觉不穿模）。
+pub const CRASH_MAX_PENETRATION_M: f64 = 0.65;
 
 /// Orbiter 式位移速率阈值：`dst²/dt > 1e-4` → 仍在移动 [m²/s]。
 const LAND_MOVE_RATE2: f64 = 1e-4;
@@ -34,10 +35,12 @@ const LAND_ANGLE_RATE: f64 = 1e-4;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ContactOutcome {
     None,
-    /// 坠毁。`water` 时文案为坠入水面；`force_n` 为触发时法向接触力。
+    /// 坠毁。`water` 时文案为坠入水面；`force_n` 为触发时法向接触力；
+    /// `penetration_m` 为触发时最深穿透（力超限触发时为当前穿透）。
     Crash {
         water: bool,
         force_n: f64,
+        penetration_m: f64,
     },
     /// 着陆成功（已校正贴地）。
     Landed {
@@ -205,6 +208,7 @@ pub fn apply_contact_checks(
         return ContactOutcome::Crash {
             water: true,
             force_n,
+            penetration_m: (-contact.max_penetration).max(0.0),
         };
     }
 
@@ -219,6 +223,7 @@ pub fn apply_contact_checks(
     }
 
     // 曾离地后：过大接触力/穿透 → 坠毁（不用 v_imp）。
+    let penetration_m = (-contact.max_penetration).max(0.0);
     if contact_force_is_crash(&contact, mass) {
         land_dwell.clear();
         let active = asm.active.min(asm.vessels.len().saturating_sub(1));
@@ -226,6 +231,7 @@ pub fn apply_contact_checks(
         return ContactOutcome::Crash {
             water: false,
             force_n,
+            penetration_m,
         };
     }
 

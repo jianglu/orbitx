@@ -1439,3 +1439,31 @@ fn primary_contact_still_cached_after_step() {
         asm.last_surface_contact
     );
 }
+
+#[test]
+fn mark_crashed_freezes_at_surface_corotation_velocity() {
+    let stage = StageSpec {
+        name: "S1",
+        dry_mass: 1000.0,
+        length: 10.0,
+        radius: 1.0,
+        ..Default::default()
+    };
+    let pos = Vec3::new(6_371_010.0, 0.0, 0.0);
+    let mut asm = Assembly::new(
+        &[stage],
+        StateVectors {
+            pos,
+            vel: Vec3::new(0.0, 0.0, 500.0),
+            ..Default::default()
+        },
+    );
+    asm.planet_orientation.omega = Vec3::new(0.0, 7.2921e-5, 0.0);
+    asm.mark_crashed(0);
+    let expected = orbitx_dynamics::surface_inertial_velocity(pos, asm.planet_orientation.omega);
+    assert!(
+        (asm.state.vel - expected).length() < 1e-9,
+        "坠毁冻结速度应为地表共转速度，而非惯性零速"
+    );
+    assert!((asm.vessels[0].state.vel - expected).length() < 1e-9);
+}

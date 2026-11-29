@@ -556,16 +556,22 @@ impl Assembly {
         &self.vessels[self.active.min(self.vessels.len().saturating_sub(1))].diagnostics
     }
 
-    /// 上层判定坠毁后置位：清零该船速度/角速度；若在主栈则同步冻结 `state`。
+    /// 上层判定坠毁后置位：速度冻结在地表共转速度（无自转时自然退化为 0，
+    /// 避免惯性零速导致相对地表速度跳变 438 m/s 与 HUD ACC 假尖峰）、角速度清零；
+    /// 若在主栈则同步冻结 `state`。
     pub fn mark_crashed(&mut self, vi: usize) {
         if vi >= self.vessels.len() {
             return;
         }
+        let omega_p = self.planet_orientation.omega;
+        let v_pos = self.vessels[vi].state.pos;
         self.vessels[vi].crashed = true;
-        self.vessels[vi].state.vel = Vec3::ZERO;
+        self.vessels[vi].state.vel =
+            orbitx_dynamics::surface_inertial_velocity(v_pos, omega_p);
         self.vessels[vi].state.omega = Vec3::ZERO;
         if self.components.iter().any(|c| c.vessel_index == vi) {
-            self.state.vel = Vec3::ZERO;
+            self.state.vel =
+                orbitx_dynamics::surface_inertial_velocity(self.state.pos, omega_p);
             self.state.omega = Vec3::ZERO;
         }
     }

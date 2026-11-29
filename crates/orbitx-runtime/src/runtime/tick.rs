@@ -120,10 +120,18 @@ pub fn tick(
                 &mut sim.landed,
                 sim_t_s,
             ) {
-                crash::ContactOutcome::Crash { water, force_n } => {
+                crash::ContactOutcome::Crash {
+                    water,
+                    force_n,
+                    penetration_m,
+                } => {
                     let name = sim.asm.active_name().to_string();
                     sim.crash_msg = if water {
                         format!("{name} 坠入水面")
+                    } else if penetration_m > crash::CRASH_MAX_PENETRATION_M {
+                        format!(
+                            "{name} 撞击地面，穿透 {penetration_m:.2} m（接触力 {force_n:.0} N）"
+                        )
                     } else {
                         format!("{name} 撞击地面，接触力 {force_n:.0} N")
                     };

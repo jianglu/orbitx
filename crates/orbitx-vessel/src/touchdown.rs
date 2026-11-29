@@ -46,14 +46,16 @@ pub fn make_landing_gear(
 
 /// 无配置触点时的默认底部触点（圆柱底环三点）。
 ///
-/// 对齐 Orbiter 默认：`stiffness ≈ mass×20`、`damping ≈ 0.1×stiffness`。
+/// 对齐 Orbiter 默认：`stiffness ≈ mass×20`；阻尼取 `0.18×stiffness`
+/// （总刚度 60m、ζ ≈ 0.70 最优阻尼：3 m/s 软着陆峰值力 ~3.3g < 5g 幸存、
+/// 峰值穿透 ~0.36 m，≥4.5 m/s 硬撞自然触发 5g 力门限）。
 /// 仅用于步进物理与坠毁/着陆判定，不写回用户配置。
 /// 缺省着陆触点：底沿环（`bottom_offset_m` = 级原点到底沿的真实外观距离，
 /// 几何近似时 = length/2）。
 pub fn default_bottom_touchdown(mass: f64, bottom_offset_m: f64, radius: f64) -> Vec<TouchdownVertex> {
     let m = mass.max(1.0);
     let stiffness = (m * 20.0).max(1e5);
-    let damping = stiffness * 0.1;
+    let damping = stiffness * 0.18;
     let ring_r = radius.max(0.1);
     make_landing_gear(ring_r, -bottom_offset_m, stiffness, damping, 0.5)
 }
