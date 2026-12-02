@@ -49,6 +49,12 @@ pub struct GraphIr {
     pub nodes: Vec<GraphNode>,
     #[serde(default)]
     pub edges: Vec<GraphEdge>,
+    /// 合成标记（WORKFLOW.md §5.5 合成图口径）：`true` = [`load_composed`] 经
+    /// [`compose`] 拼接的合成产物。文件层无此键（serde skip）：解析所得 IR 恒为
+    /// `false`（单文件口径），标记只由合成产物置位并随 IR 传播——下游重验调用点
+    /// （如 `GraphWorkFlow::try_new`）经 [`validate`] 自动走对口径，无需感知合成形态。
+    #[serde(skip)]
+    pub composed: bool,
 }
 
 /// 叠加文件引用头（WORKFLOW.md §9.1）：基础图停机节点 → 叠加段入口主节点。
@@ -192,6 +198,29 @@ pub fn from_toml_str(
 pub fn validate(
     ir: &GraphIr,
     stage_ports: Option<&HashMap<String, StagePorts>>,
+) -> Result<(), SchemaError> {
+    // 合成产物（IR 自带合成标记）随 IR 走合成口径——下游重验调用点
+    // （`GraphWorkFlow::try_new` 等）零改动即对齐 WORKFLOW.md §5.5 合成图规则；
+    // 解析 / 直载所得单文件整图标记恒 `false` = 既有单文件口径零回归。
+    validate_inner(ir, stage_ports, ir.composed)
+}
+
+/// 合成图整体校验（[`load_composed`] 合成产物专用，WORKFLOW.md §5.5 / §9.1）：
+/// 规则面与 [`validate`] 相同，唯 halt 拓扑强制**合成口径**——两 kind 同规则
+/// （恰 1 末段停机出边 = 0 + 前缀停机恰 1 出边指向主节点）；单文件 Target 的
+/// 「Halt = 末端」护栏不适用于合成图（基础层 halt 出边 1 = `entry_link` 展开的
+/// 必经形态）。单文件整图请走 [`validate`]（护栏生效）。
+pub fn validate_composed(
+    ir: &GraphIr,
+    stage_ports: Option<&HashMap<String, StagePorts>>,
+) -> Result<(), SchemaError> {
+    validate_inner(ir, stage_ports, true)
+}
+
+fn validate_inner(
+    ir: &GraphIr,
+    stage_ports: Option<&HashMap<String, StagePorts>>,
+    composed: bool,
 ) -> Result<(), SchemaError> {
     if ir.base.is_some() || ir.entry_link.is_some() {
         return Err(SchemaError::Validate(
@@ -392,19 +421,25 @@ pub fn validate(
         }
     }
 
-    validate_halt_topology(ir, &by_id, &outs)?;
+    validate_halt_topology(ir, composed, &by_id, &outs)?;
 
     Ok(())
 }
 
 /// Halt 拓扑规则（WORKFLOW.md §5.5）：
-/// - `kind=target`：Halt 出边数必须 = 0（末端）；
-/// - `kind=super`：无 halt 不拒（自由程序照常运行）；存在 halt 时——恰好一个
-///   出边 = 0（末段终点），其余（前缀）出边恰好 = 1 且指向主节点（增量段入口）；
+/// - 单文件整图（`composed = false`）：`kind=target` Halt 出边数必须 = 0（末端，
+///   终局护栏，防 post-goal 续行）；`kind=super` 无 halt 不拒（自由程序照常运行），
+///   存在 halt 时——恰好一个出边 = 0（末段终点），其余（前缀）出边恰好 = 1 且
+///   指向主节点（增量段入口）；
+/// - 合成图（`composed = true`，[`load_composed`] 产物）：**两 kind 同规则**——
+///   恰好一个末段停机（出边 = 0）+ 前缀停机恰 1 出边指向主节点（= `entry_link`
+///   展开的边界边）；Target 合成态与 Super 对齐，单文件 Target 护栏不适用
+///   （基础层 halt 出边 1 = 合成必经形态）；
 /// - 入边闭集：Halt 只接受主节点口 / 条件 true·false / 延时 out；激活、驱动拒连；
 /// - 参数为纯 bool，无额外校验（组合语义注记见 §5.5）。
 fn validate_halt_topology(
     ir: &GraphIr,
+    composed: bool,
     by_id: &HashMap<&str, &GraphNode>,
     outs: &HashMap<(&str, &str), Vec<&str>>,
 ) -> Result<(), SchemaError> {
@@ -446,13 +481,14 @@ fn validate_halt_topology(
         }
     }
 
-    // 出边规则。
+    // 出边规则。拒载文案按调用口径输出：单文件整图报「Target 图 / Super 图」，
+    // 合成图报「合成图」（避免 Target 合成被误读为单文件护栏违规）。
     let out_counts: Vec<(&str, usize)> = halt_ids
         .iter()
         .map(|h| (*h, outs.get(&(*h, "out")).map(|v| v.len()).unwrap_or(0)))
         .collect();
     match ir.kind {
-        WorkFlowKind::Target => {
+        WorkFlowKind::Target if !composed => {
             for (h, n) in &out_counts {
                 if *n != 0 {
                     return Err(SchemaError::Validate(format!(
@@ -461,25 +497,28 @@ fn validate_halt_topology(
                 }
             }
         }
-        WorkFlowKind::Super => {
+        // 合成态 Target 与 Super 同规则（WORKFLOW.md §5.5 合成图口径：恰 1 末段
+        // 停机 + 前缀停机恰 1 出边指向主节点）。
+        WorkFlowKind::Target | WorkFlowKind::Super => {
+            let label = if composed { "合成图" } else { "Super 图" };
             let end: Vec<_> = out_counts.iter().filter(|(_, n)| *n == 0).collect();
             let prefix: Vec<_> = out_counts.iter().filter(|(_, n)| *n != 0).collect();
             if end.len() != 1 {
                 return Err(SchemaError::Validate(format!(
-                    "Super 图须恰好一个末段停机（出边 = 0），实际 {}",
+                    "{label}须恰好一个末段停机（出边 = 0），实际 {}",
                     end.len()
                 )));
             }
             for (h, n) in &prefix {
                 if *n != 1 {
                     return Err(SchemaError::Validate(format!(
-                        "Super 图前缀停机 {h} 出边须恰好 1（增量段入口），实际 {n}"
+                        "{label}前缀停机 {h} 出边须恰好 1（增量段入口），实际 {n}"
                     )));
                 }
                 for to in &outs[&(*h, "out")] {
                     if !matches!(by_id[to].body, NodeBody::Main { .. }) {
                         return Err(SchemaError::Validate(format!(
-                            "Super 图前缀停机 {h} 出边须指向主节点（增量段入口），实际指向 {to}"
+                            "{label}前缀停机 {h} 出边须指向主节点（增量段入口），实际指向 {to}"
                         )));
                     }
                 }
@@ -491,7 +530,8 @@ fn validate_halt_topology(
 
 /// DLC 叠加合成（WORKFLOW.md §8.1 / §9.1）：基础层 + 叠加段 → 单合成图。
 ///
-/// 校验（合成专属，口域 / 闭集 / halt 拓扑交由合成后整体 [`validate`]）：
+/// 校验（合成专属，口域 / 闭集 / halt 拓扑交由合成后整体 [`validate_composed`]，
+/// WORKFLOW.md §5.5 合成图口径）：
 /// ① **两层 kind 必须相同**（kind = 控制模式，由组别级别决定：target =
 ///    TargetWorkFlow/TargetController / super = SuperWorkFlow/BaseController；
 ///    层 = base/addon 由任务序号决定，两者是独立轴——不得跨 kind 拼接）；
@@ -600,13 +640,20 @@ pub fn compose(base: GraphIr, addon: GraphIr, link: &EntryLink) -> Result<GraphI
         entry_link: None,
         nodes,
         edges,
+        // 合成标记随产物置位：下游重验（GraphWorkFlow::try_new 等）经 validate
+        // 自动走合成图口径（WORKFLOW.md §5.5）。
+        composed: true,
     })
 }
 
 /// 加载图工作流（单文件整图 / DLC 叠加文件统一入口，WORKFLOW.md §8.1）：
 /// 按文件内 `base` 键分形态——无 = 单文件整图直载（`from_toml_str` 语义）；
-/// 有 = 同目录读基础文件（sibling，防路径逃逸），基础图先单独按 target 口径校验，
-/// 再 [`compose`] 合成并整体校验。错误信息携带具体文件名。
+/// 有 = 同目录读基础文件（sibling，防路径逃逸），基础文件先单独按**单文件口径**
+/// 校验（基础文件必须独立合法——Target 基础文件 Halt 出边 = 0 护栏不变），
+/// 再 [`compose`] 合成并按**合成图口径**整体校验（[`validate_composed`]，
+/// WORKFLOW.md §5.5：两 kind 同规则）。合成产物携带合成标记，下游重验
+/// （`GraphWorkFlow::try_new`）经 [`validate`] 自动对齐合成口径。错误信息携带
+/// 具体文件名。
 pub fn load_composed(
     path: &Path,
     stage_ports: Option<&HashMap<String, StagePorts>>,
@@ -666,7 +713,7 @@ pub fn load_composed(
     })?;
 
     let composed = compose(base_ir, ir, &link)?;
-    validate(&composed, stage_ports)?;
+    validate_composed(&composed, stage_ports)?;
     Ok(composed)
 }
 

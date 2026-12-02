@@ -1539,7 +1539,8 @@ to = "d1"
 
 // ---- C5 DLC 叠加合成（WORKFLOW.md §8.1 / §9.1；P1）----
 
-/// 基础图（target 口径，halt 出边 0 = 唯一末段；`entry_link.halt` 所指）。
+/// 基础图（super 口径：恰 1 末段停机 + 前缀停机 1 出边指向增量段入口；
+/// `entry_link.halt` 所指）。Target 口径合成夹具见 [`TARGET_BASE_TOML`]。
 const BASE_TOML: &str = r#"
 schema = 1
 kind = "super"
@@ -1793,6 +1794,312 @@ fn from_toml_str_rejects_addon_keys() {
     // 直解析读到 base/entry_link → 拒（叠加文件须经 load_composed）。
     let err = from_toml_str(ADDON_TOML, None).unwrap_err();
     assert!(err.to_string().contains("load_composed"), "{err}");
+}
+
+// —— Target 合成态（WORKFLOW.md §5.5 合成图口径，2026-12-01 校验层缺口修复）——
+//
+// 漏测实锤：C5 合成夹具 BASE_TOML / ADDON_TOML 全部 kind = "super"，
+// target+target 合成路径零覆盖——v6 重配平后初中/高中 workflow_level = "basic"
+// （全部 Target），任务二叠加 = Target+Target 合成，曾被「Target 图停机出边须
+// 为 0」100% 拒载（校验层缺口，非 compose 设计错：entry_link 语义 = 前缀停机
+// 1 出边指向增量段入口，与单文件 Target「Halt = 末端」护栏是两期产物）。
+
+/// Target 基础图（单文件口径合法：halt 出边 0 = 唯一末段；`entry_link.halt` 所指）。
+const TARGET_BASE_TOML: &str = r#"
+schema = 1
+kind = "target"
+name = "target_base"
+
+[[nodes]]
+id = "ign0"
+type = "ignite"
+
+[[nodes]]
+id = "m1"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "d1"
+type = "drive"
+mode = "vertical_hold"
+throttle = 1.0
+
+[[nodes]]
+id = "hp"
+type = "halt"
+
+[[edges]]
+from = "ign0"
+to = "m1"
+
+[[edges]]
+from = "m1"
+from_port = "flight"
+to = "d1"
+
+[[edges]]
+from = "m1"
+from_port = "flight"
+to = "hp"
+"#;
+
+/// Target 叠加文件（引用头 + 增量段；不含基础图任何节点）。
+const TARGET_ADDON_TOML: &str = r#"
+schema = 1
+kind = "target"
+name = "target_addon"
+base = "target_base.toml"
+
+[entry_link]
+halt = "hp"
+to = "m2"
+
+[[nodes]]
+id = "m2"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "d2"
+type = "drive"
+action = "throttle"
+group = "hold"
+level = 1.0
+
+[[nodes]]
+id = "he"
+type = "halt"
+
+[[edges]]
+from = "m2"
+from_port = "flight"
+to = "d2"
+
+[[edges]]
+from = "m2"
+from_port = "flight"
+to = "he"
+"#;
+
+/// Target 单文件整图（halt 出边 1 = 单文件护栏违例样本）。
+const TARGET_SINGLE_HALT_OUT_TOML: &str = r#"
+schema = 1
+kind = "target"
+name = "target_guard"
+
+[[nodes]]
+id = "ign0"
+type = "ignite"
+
+[[nodes]]
+id = "m1"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "d1"
+type = "drive"
+mode = "vertical_hold"
+throttle = 1.0
+
+[[nodes]]
+id = "m2"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "hp"
+type = "halt"
+
+[[edges]]
+from = "ign0"
+to = "m1"
+
+[[edges]]
+from = "m1"
+from_port = "flight"
+to = "d1"
+
+[[edges]]
+from = "m1"
+from_port = "flight"
+to = "hp"
+
+[[edges]]
+from = "hp"
+from_port = "out"
+to = "m2"
+"#;
+
+#[test]
+fn composed_target_addon_loads_end_to_end() {
+    // T2（核心新增，修复前必红 = 回归证明）：target+target 合成端到端。
+    // 修复前 load_composed 合成后整体校验走单文件 Target 口径（全部 halt
+    // 出边 = 0），基础 halt 被 entry_link 展开出边 1 即拒——初中/高中任务二
+    // 100% 拒载的直接根因。
+    let dir = temp_dir_unique("target_compose_ok");
+    std::fs::write(dir.join("target_base.toml"), TARGET_BASE_TOML).unwrap();
+    std::fs::write(dir.join("target_addon.toml"), TARGET_ADDON_TOML).unwrap();
+
+    // 基础文件按单文件口径独立合法（halt 出边 0）。
+    let base = load_composed(&dir.join("target_base.toml"), None).expect("target 基础文件直载");
+    assert_eq!(base.kind, WorkFlowKind::Target);
+
+    // 叠加合成：kind 沿用 Target；entry_link 展开为 hp→m2 真实边界边；
+    // hp 出边 1（前缀）、he 出边 0（末段）。
+    let composed = load_composed(&dir.join("target_addon.toml"), None).expect("target 合成加载");
+    assert_eq!(composed.kind, WorkFlowKind::Target);
+    assert!(composed.base.is_none() && composed.entry_link.is_none());
+    assert_eq!(composed.nodes.len(), 7, "基础 4 + 增量 3");
+    assert!(
+        composed
+            .edges
+            .iter()
+            .any(|e| e.from == "hp" && e.to == "m2" && e.from_port == "out"),
+        "entry_link 展开为 hp→m2 边界边"
+    );
+    let hp_out = composed
+        .edges
+        .iter()
+        .filter(|e| e.from == "hp" && e.from_port == "out")
+        .count();
+    assert_eq!(hp_out, 1, "前缀停机恰 1 出边");
+    assert!(!composed.edges.iter().any(|e| e.from == "he"), "末段停机出边 0");
+
+    // 会话构建口径对拍（runtime / wf_probe 同链）：try_new 重验按合成口径，
+    // Target 合成图不再被单文件护栏误拒。
+    let asm = launch_asm("hold");
+    GraphWorkFlow::try_new(composed, &asm, 0.0).expect("合成图会话构建（runtime 重验口径）");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn target_single_file_halt_out_edge_still_rejected() {
+    // T5 护栏回归：单文件 Target 整图 halt 出边 1 → 单文件口径仍拒（终局
+    // 护栏不变，防 post-goal 续行改变竞赛停机语义；合成态放开不外溢单文件）。
+    let err = from_toml_str(TARGET_SINGLE_HALT_OUT_TOML, None).unwrap_err();
+    assert!(err.to_string().contains("出边数须为 0"), "{err}");
+}
+
+#[test]
+fn composed_base_file_keeps_single_file_strict() {
+    // T6：load_composed 的基础文件在合成前按单文件口径单独校验——Target 基础
+    // 文件 halt 出边 1 仍拒（合成口径不回灌基础层）。
+    let dir = temp_dir_unique("target_base_strict");
+    let bad_base = TARGET_BASE_TOML.replace(
+        "[[edges]]\nfrom = \"m1\"\nfrom_port = \"flight\"\nto = \"hp\"",
+        "[[nodes]]\nid = \"m2\"\ntype = \"main\"\nstage = \"hold\"\n\n[[edges]]\nfrom = \"m1\"\nfrom_port = \"flight\"\nto = \"hp\"\n\n[[edges]]\nfrom = \"hp\"\nfrom_port = \"out\"\nto = \"m2\"",
+    );
+    std::fs::write(dir.join("target_base.toml"), bad_base).unwrap();
+    std::fs::write(dir.join("target_addon.toml"), TARGET_ADDON_TOML).unwrap();
+    let err = load_composed(&dir.join("target_addon.toml"), None).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("基础文件") && msg.contains("校验失败"), "{msg}");
+    assert!(msg.contains("出边数须为 0"), "{msg}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn target_base_ir() -> GraphIr {
+    from_toml_str(TARGET_BASE_TOML, None).unwrap()
+}
+
+#[test]
+fn composed_target_prefix_halt_must_point_to_main() {
+    // T3：target 合成图前缀停机出边须指向主节点——两层防线各自把关：
+    // ① compose 层：entry_link.to 非 Main（drive）→ 拒；
+    // ② validate_composed 层：手工构造合成图绕过 compose（前缀 halt 出边指向
+    //    drive）→ 拒（合成口径与 super 同款规则）。
+    let err = compose(target_base_ir(), raw_addon(TARGET_ADDON_TOML), &EntryLink {
+        halt: "hp".into(),
+        to: "d2".into(),
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("须为主节点"), "{err}");
+
+    let composed_toml = r#"
+schema = 1
+kind = "target"
+name = "target_bad_prefix"
+
+[[nodes]]
+id = "ign0"
+type = "ignite"
+
+[[nodes]]
+id = "m1"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "hp"
+type = "halt"
+
+[[nodes]]
+id = "m2"
+type = "main"
+stage = "hold"
+
+[[nodes]]
+id = "d2"
+type = "drive"
+action = "throttle"
+group = "hold"
+level = 1.0
+
+[[nodes]]
+id = "he"
+type = "halt"
+
+[[edges]]
+from = "ign0"
+to = "m1"
+
+[[edges]]
+from = "m1"
+from_port = "flight"
+to = "hp"
+
+[[edges]]
+from = "hp"
+from_port = "out"
+to = "d2"
+
+[[edges]]
+from = "m2"
+from_port = "flight"
+to = "d2"
+
+[[edges]]
+from = "m2"
+from_port = "flight"
+to = "he"
+"#;
+    // 裸解析构造（无 base/entry_link 键；单文件口径会以「出边数须为 0」拒——
+    // 此处强制合成口径，验证「须指向主节点」分支）。
+    let composed: GraphIr = toml::from_str(composed_toml).unwrap();
+    let err2 = validate_composed(&composed, None).unwrap_err();
+    assert!(err2.to_string().contains("须指向主节点"), "{err2}");
+}
+
+#[test]
+fn composed_target_double_end_halt_rejected() {
+    // T4：target 合成图双末段停机拒（合成口径与 super 同规则：恰 1 末段）。
+    let dir = temp_dir_unique("target_double_end");
+    std::fs::write(dir.join("target_base.toml"), TARGET_BASE_TOML).unwrap();
+    let addon2 = TARGET_ADDON_TOML.replace(
+        "[[nodes]]\nid = \"he\"\ntype = \"halt\"\n",
+        "[[nodes]]\nid = \"he1\"\ntype = \"halt\"\n\n[[nodes]]\nid = \"he2\"\ntype = \"halt\"\n",
+    );
+    let addon2 = addon2.replace(
+        "[[edges]]\nfrom = \"m2\"\nfrom_port = \"flight\"\nto = \"he\"",
+        "[[edges]]\nfrom = \"m2\"\nfrom_port = \"flight\"\nto = \"he1\"\n\n[[edges]]\nfrom = \"m2\"\nfrom_port = \"flight\"\nto = \"he2\"",
+    );
+    std::fs::write(dir.join("target_addon.toml"), addon2).unwrap();
+    let err = load_composed(&dir.join("target_addon.toml"), None).unwrap_err();
+    assert!(err.to_string().contains("恰好一个末段停机"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 fn temp_dir_unique(tag: &str) -> std::path::PathBuf {
