@@ -1536,3 +1536,102 @@ fn docked_vessels_get_cluster_load_and_env_scalars() {
     );
     assert!(d1.drag_force.abs() < 1e-9, "坞接船气动合力应为 0（代理口径）");
 }
+
+// ── payload_satbus WB-11（INS-OR）：罩瓣 undock 侧回归 ──
+// 分离速度质量比分配 + ω×r 牵连 + 翻滚轴/幅值（tumble=0.35 显式生效，
+// 不落 0.25 兜底——CONFIG_TOML.md:106 / 架构文档 §2.4「禁止依赖兜底」）。
+
+/// 模块（keep）+ 罩瓣（leave，径向 +X 对接）双体装配。
+fn fairing_pair(tumble: f64) -> Assembly {
+    let module = StageSpec {
+        name: "S2",
+        dry_mass: 3000.0,
+        length: 8.0,
+        radius: 1.9,
+        separation_impulse: 2.0,
+        docks: Some(vec![crate::dock::DockPort::with_rot(
+            Vec3::new(1.9, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )]),
+        ..Default::default()
+    };
+    let f1 = StageSpec {
+        name: "F1",
+        dry_mass: 500.0,
+        length: 10.0,
+        radius: 1.9,
+        separation_impulse: 2.0,
+        separation_tumble_rad_s: tumble,
+        is_fairing_shell: true,
+        docks: Some(vec![crate::dock::DockPort::with_rot(
+            Vec3::new(-1.9, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )]),
+        ..Default::default()
+    };
+    Assembly::with_dock_links(&[module, f1], StateVectors::default(), &[(0, 0, 1, 0)])
+}
+
+#[test]
+fn wb11_fairing_undock_mass_ratio_and_tumble_035() {
+    let mut asm = fairing_pair(0.35);
+    let f1_id = asm.vessels[1].id;
+    let split = asm.undock(f1_id, 0, 2.0);
+    assert_eq!(split, vec![1], "罩瓣为 leave 侧");
+    assert!(asm.vessels[1].detached);
+
+    // 质量比（ω=0 基线）：v_leave = vsep×M_keep/M_tot = 2×3000/3500；
+    // keep 反冲 v_struct = vsep×M_leave/M_tot = 2×500/3500。
+    let v_leave = asm.vessels[1].state.vel.x;
+    let v_keep = asm.state.vel.x;
+    assert!(
+        (v_leave - 2.0 * 3000.0 / 3500.0).abs() < 1e-9,
+        "leave 分离速度应按质量比分配，got {v_leave}"
+    );
+    assert!(
+        (v_keep + 2.0 * 500.0 / 3500.0).abs() < 1e-9,
+        "keep 反冲应按质量比分配，got {v_keep}"
+    );
+
+    // 翻滚：显式 0.35 rad/s 生效（轴 = 长轴(+Y) × 分离方向(+X) = −Z），
+    // 不落 0.25 兜底。
+    let omega = asm.vessels[1].state.omega;
+    assert!(
+        (omega.length() - 0.35).abs() < 1e-9,
+        "tumble=0.35 显式生效，got |ω|={}",
+        omega.length()
+    );
+    assert!(omega.z < 0.0, "翻滚轴应沿长轴×分离方向 = −Z，got {omega:?}");
+}
+
+#[test]
+fn wb11_undock_omega_r_coupling_term_sign() {
+    // ω×r 牵连（assembly/mod.rs rotvel）：组合体 ω=+Z、罩瓣在 +X 侧 →
+    // 牵连速度 = ω×r 沿 −Y 叠加到 leave。
+    let mut asm = fairing_pair(0.0);
+    asm.state.omega = Vec3::new(0.0, 0.0, 0.1);
+    let f1_id = asm.vessels[1].id;
+    let _ = asm.undock(f1_id, 0, 2.0);
+    // 罩瓣位置在模块 +X 侧（径向口装配），牵连 y 分量必为负。
+    assert!(
+        asm.vessels[1].state.vel.y < -1e-6,
+        "ω×r 牵连项应沿 −Y 叠加，got {:?}",
+        asm.vessels[1].state.vel
+    );
+}
+
+#[test]
+fn wb11_tumble_zero_falls_back_025() {
+    // 既有兜底语义回归：缺省 0 → 0.25 rad/s（对比用例，与 0.35 断言互补）。
+    let mut asm = fairing_pair(0.0);
+    let f1_id = asm.vessels[1].id;
+    let _ = asm.undock(f1_id, 0, 2.0);
+    let omega = asm.vessels[1].state.omega;
+    assert!(
+        (omega.length() - 0.25).abs() < 1e-9,
+        "缺省兜底 0.25，got |ω|={}",
+        omega.length()
+    );
+}

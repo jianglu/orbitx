@@ -1640,3 +1640,290 @@ fn set_attitude_nose_dispatch_and_slice_passthrough() {
     }
     assert!(saw_empty, "切换后应有切片下发");
 }
+
+// ── payload_satbus（INS-OR）：StageConfig 两键 / RCS 注入 / 同件投影 ──
+
+use orbitx_config::RocketConfig;
+use orbitx_vessel::stage_spec_from_config;
+
+/// WB-14a（旧档兼容）：旧 sim.toml 无两键 → serde 缺省 None/false，逐位兼容；
+/// 新档两键可解析（03 §2.7 兼容矩阵）。
+#[test]
+fn wb14_stage_config_keys_default_and_parse() {
+    let old = RocketConfig::from_toml_str(
+        r#"
+name = "old"
+class = "old"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+"#,
+    )
+    .unwrap();
+    let s = &old.stages[0];
+    assert!(s.rcs_max_thrust_n.is_none(), "旧档缺省 None = 无 RCS");
+    assert!(!s.is_fairing_shell, "旧档缺省 false = 普通级");
+
+    let new = RocketConfig::from_toml_str(
+        r#"
+name = "new"
+class = "new"
+[[stages]]
+name = "F1"
+dry_mass = 500.0
+length = 10.0
+radius = 1.9
+separation_impulse = 2.0
+is_fairing_shell = true
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+rcs_max_thrust_n = 900.0
+"#,
+    )
+    .unwrap();
+    assert_eq!(new.stages[0].is_fairing_shell, true);
+    assert_eq!(new.stages[1].rcs_max_thrust_n, Some(900.0));
+    assert!(!new.stages[1].is_fairing_shell);
+}
+
+/// WB-14b（注入形状）+ 几何 size 口径：add_default_rcs 后 6 旋转 ×(max/2) +
+/// 6 平移 ×(max/6)、Isp 220、位置由 size = geometry.max_radius_m 公式化。
+#[test]
+fn wb14_inject_default_rcs_shape_and_size() {
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "mod"
+class = "mod"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+rcs_max_thrust_n = 900.0
+[stages.geometry]
+bottom_offset_m = 4.0
+top_offset_m = 4.0
+max_radius_m = 1.6
+"#,
+    )
+    .unwrap();
+    let stages: Vec<StageSpec> = cfg.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = orbitx_vessel::Assembly::new(&stages, StateVectors::default());
+    crate::session::inject_default_rcs(&mut asm, &stages, &cfg.stages);
+    let v = &asm.vessels[0];
+    assert_eq!(v.thrusters.len(), 12, "纯 RCS 级注入 12 台");
+    assert_eq!(v.thruster_groups.len(), 12);
+    assert_eq!(v.n_main_thrusters, 0, "注入台追加在主推之后");
+    use orbitx_vessel::{ThrusterGroup, ThrusterGroupType as G};
+    fn by_group(v: &orbitx_vessel::Vessel, g: G) -> &orbitx_vessel::Thruster {
+        let grp = v.thruster_groups.iter().find(|x| x.group_type == g).unwrap();
+        &v.thrusters[grp.thruster_indices[0]]
+    }
+    let s = 1.6; // size = geometry.max_radius_m（非 radius 1.5——几何优先口径）
+    let cases = [
+        (G::AttPitchUp, [0.0, 0.0, s], [0.0, 1.0, 0.0], 450.0),
+        (G::AttPitchDown, [0.0, 0.0, -s], [0.0, 1.0, 0.0], 450.0),
+        (G::AttYawLeft, [0.0, 0.0, s], [-1.0, 0.0, 0.0], 450.0),
+        (G::AttYawRight, [0.0, 0.0, -s], [-1.0, 0.0, 0.0], 450.0),
+        (G::AttBankLeft, [s, 0.0, 0.0], [0.0, 1.0, 0.0], 450.0),
+        (G::AttBankRight, [-s, 0.0, 0.0], [0.0, 1.0, 0.0], 450.0),
+    ];
+    use orbitx_math::Vec3;
+    for (g, pos, dir, thrust) in cases {
+        let t = by_group(v, g);
+        let (p, d) = (Vec3::new(pos[0], pos[1], pos[2]), Vec3::new(dir[0], dir[1], dir[2]));
+        assert!(
+            (t.pos - p).length() < 1e-12 && (t.base_dir - d).length() < 1e-12,
+            "{g:?} pos/dir 应合 §4.6 表（v1.2 修正后），got {:?} {:?}",
+            t.pos,
+            t.base_dir
+        );
+        assert!((t.max_thrust - thrust).abs() < 1e-9, "{g:?} 推力 max/2");
+        assert!((t.isp - 220.0).abs() < 1e-9, "{g:?} Isp 220 固定");
+    }
+    for (g, dir) in [
+        (G::AttRight, [1.0, 0.0, 0.0]),
+        (G::AttLeft, [-1.0, 0.0, 0.0]),
+        (G::AttUp, [0.0, 1.0, 0.0]),
+        (G::AttDown, [0.0, -1.0, 0.0]),
+        (G::AttForward, [0.0, 0.0, 1.0]),
+        (G::AttBack, [0.0, 0.0, -1.0]),
+    ] {
+        let t = by_group(v, g);
+        assert!(
+            t.pos.length() < 1e-12,
+            "{g:?} 平移喷口过质心，got {:?}",
+            t.pos
+        );
+        let d = Vec3::new(dir[0], dir[1], dir[2]);
+        assert!((t.base_dir - d).length() < 1e-12);
+        assert!((t.max_thrust - 150.0).abs() < 1e-9, "{g:?} 平移 max/6");
+    }
+}
+
+/// WB-14c（零回归）：旧档（无键）装配零注入——thrusters/groups 与既有链
+/// 逐位一致；rcs_enabled 缺省关（WorkFlow 标志 false）时步进不耗燃料。
+#[test]
+fn wb14_no_key_means_no_injection_and_fuel_untouched_when_rcs_off() {
+    // 旧档零注入。
+    let old = RocketConfig::from_toml_str(
+        r#"
+name = "old"
+class = "old"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.tanks]]
+id = 0
+max_mass = 500.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+"#,
+    )
+    .unwrap();
+    let stages: Vec<StageSpec> = old.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = orbitx_vessel::Assembly::new(&stages, StateVectors::default());
+    crate::session::inject_default_rcs(&mut asm, &stages, &old.stages);
+    assert!(
+        asm.vessels[0].thrusters.is_empty() && asm.vessels[0].thruster_groups.is_empty(),
+        "无键级零注入（caps.rcs_groups 投影零差异的源头）"
+    );
+
+    // rcs_enabled 关：注入级步进燃料读数不变（上升段不耗模块燃料）。
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "mod"
+class = "mod"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+rcs_max_thrust_n = 900.0
+[[stages.tanks]]
+id = 0
+max_mass = 1000.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+"#,
+    )
+    .unwrap();
+    let stages: Vec<StageSpec> = cfg.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = orbitx_vessel::Assembly::new(&stages, StateVectors::default());
+    crate::session::inject_default_rcs(&mut asm, &stages, &cfg.stages);
+    let f0 = asm.vessels[0].fuel_mass();
+    for _ in 0..10 {
+        asm.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
+    assert!(
+        (asm.vessels[0].fuel_mass() - f0).abs() < 1e-9,
+        "rcs_enabled 关（无任何组指令）时燃料读数不变"
+    );
+}
+
+/// WB-18（R-7.4 同件投影专项）：复合件快照 → sim.toml（同件 Mass+Tank+Engine
+/// +Rcs）→ orbitx 装配 → thrusters = 1 主推 + 12 RCS；主推 pos 在 −Y 端；
+/// RCS 与主推**同罐池**（RCS 组点火直接耗级内罐池）。
+#[test]
+fn wb18_body_engine_same_part_projection() {
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "satbus"
+class = "satbus"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+rcs_max_thrust_n = 900.0
+[stages.geometry]
+bottom_offset_m = 4.0
+top_offset_m = 4.0
+max_radius_m = 1.9
+[[stages.thrusters]]
+pos = [0.0, -4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 10000.0
+isp = 290.0
+[[stages.tanks]]
+id = 0
+max_mass = 1000.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+"#,
+    )
+    .unwrap();
+    let stages: Vec<StageSpec> = cfg.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = orbitx_vessel::Assembly::new(&stages, StateVectors::default());
+    crate::session::inject_default_rcs(&mut asm, &stages, &cfg.stages);
+    let v = &asm.vessels[0];
+    assert_eq!(v.thrusters.len(), 13, "1 主推 + 12 RCS（同件投影无先例固化）");
+    assert_eq!(v.n_main_thrusters, 1, "主推范围 = 复合件根引擎");
+    assert!(
+        v.thrusters[0].pos.y < 0.0 && (v.thrusters[0].pos.y - (-4.0)).abs() < 1e-12,
+        "主推 pos 在零件 −Y 端（喷口向下），got {:?}",
+        v.thrusters[0].pos
+    );
+
+    // 罐池共享：RCS 组点火 → 级内罐池消耗（主推与 RCS 同池）。
+    let f0 = v.fuel_mass();
+    orbitx_vessel::set_group_level(&mut asm.vessels[0], orbitx_vessel::ThrusterGroupType::AttUp, 1.0);
+    for _ in 0..5 {
+        asm.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
+    assert!(
+        asm.vessels[0].fuel_mass() < f0 - 1e-6,
+        "RCS 点火应消耗级内罐池（燃料共用，R-8.3 构造成立）"
+    );
+}
+
+/// WB-16（INS-OR 侧组装）：激活事件 TTL 队列 → build_slice 组装
+/// `stage_activated_events`（窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。
+#[test]
+fn wb16_build_slice_carries_stage_activated_events() {
+    let args = test_runtime_args("falcon9");
+    let session = args.load_session().unwrap();
+    let mut sim = build_sim_bundle(&session, &args.ephemeris_data).expect("bundle");
+    let mut clock = Clock::new(20);
+    for _ in 0..10 {
+        clock.advance_fixed_step();
+    }
+    // 图编排上报 (stage, born_step) → 入队（tick 1.5 步同路径）。
+    sim.activated.enqueue(vec![("S2".into(), 5)]);
+    sim.activated.prune(clock.step_index(), clock.warp());
+    let slice = tick::build_slice(&clock, &mut sim, true, &SeparationQueue::new());
+    assert_eq!(slice.stage_activated_events.len(), 1, "切片携带激活事件");
+    assert_eq!(slice.stage_activated_events[0].stage, "S2");
+    assert_eq!(slice.stage_activated_events[0].born_t_ms, 100, "born_step 5 × 20ms");
+    // serde 缺省兼容（WB-8 OR 侧）：新 slice 剥新字段（模拟旧读方/旧数据）
+    // 反序列化进新结构 → stage_activated_events 缺省空、StageTelem rcs 轴缺省 0。
+    let mut val = serde_json::to_value(orbitx_protocol::mem::Slice::default()).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .remove("stage_activated_events");
+    let stripped: orbitx_protocol::mem::Slice = serde_json::from_value(val).unwrap();
+    assert!(
+        stripped.stage_activated_events.is_empty(),
+        "旧 slice 无新字段 → serde default 命中空"
+    );
+    let old_stage = serde_json::json!({
+        "name": "S1", "fuel_pct": 50.0, "active": true, "detached": false,
+        "crashed": false, "firing": false, "empty_fuel": false,
+        "strap_on": false, "fuel": 100.0, "throttle": 0.5, "vessel_index": 0
+    });
+    let st: orbitx_protocol::mem::StageTelem = serde_json::from_value(old_stage).unwrap();
+    assert_eq!(st.rcs_rot_x, 0.0, "旧 stage 无 rcs 轴字段 → 缺省 0");
+}

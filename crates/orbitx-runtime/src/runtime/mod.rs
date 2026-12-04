@@ -1,5 +1,6 @@
 //! RuntimeService：固定步步进权威（`std::thread`）。
 
+pub mod activated_queue;
 pub mod clock;
 pub mod separation_queue;
 pub mod tick;

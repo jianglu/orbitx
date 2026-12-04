@@ -67,6 +67,9 @@ fn roundtrip_falcon9() {
             structural: None,
                 thermal: None,
                 separation_tumble_rad_s: 0.0,
+                // payload_satbus §2.1 新键缺省（字面构造与旧档同语义）。
+                rcs_max_thrust_n: None,
+                is_fairing_shell: false,
             },
             StageConfig {
                 name: "F9-S2".to_string(),
@@ -98,6 +101,9 @@ fn roundtrip_falcon9() {
             structural: None,
                 thermal: None,
                 separation_tumble_rad_s: 0.0,
+                // payload_satbus §2.1 新键缺省（字面构造与旧档同语义）。
+                rcs_max_thrust_n: None,
+                is_fairing_shell: false,
             },
         ],
     };
