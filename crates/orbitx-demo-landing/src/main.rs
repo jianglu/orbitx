@@ -15,7 +15,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use orbitx_dynamics::GravBody;
 use orbitx_math::{dot, mul, Matrix3, Quat, StateVectors, Vec3};
 use orbitx_vessel::{
-    compute_surface_forces, make_landing_gear, Assembly, StageSpec, SurfaceContact,
+    compute_surface_forces, make_landing_gear, Assembly, StepEnv, StageSpec, SurfaceContact,
 };
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -101,13 +101,13 @@ impl App {
         let grav = vec![earth];
 
         // 物理积分。
-        self.asm.step(DT, &grav);
+        self.asm.step(DT, StepEnv::primary0(&grav));
 
         // 计算地面接触力并施加到状态。
         let state = self.asm.vessels[self.asm.active].state;
         let td_points = &self.asm.vessels[self.asm.active].touchdown_points;
         let total_mass = self.asm.total_mass();
-        let contact = compute_surface_forces(td_points, &state, EARTH_R, DT, total_mass);
+        let contact = compute_surface_forces(td_points, &state, EARTH_R, DT, total_mass, Vec3::ZERO);
 
         if contact.in_contact {
             // 施加接触力冲量到速度。
@@ -374,19 +374,13 @@ fn build_landing(init_vert: f64) -> (Assembly, f64) {
     let stage = StageSpec {
         name: "Lander",
         dry_mass: DRY_MASS,
-        fuel_mass: FUEL_MASS,
-        thrust: 0.0,
-        isp: 0.0,
-        engine_dir: Vec3::new(0.0, 1.0, 0.0),
-        engine_pos: Vec3::ZERO,
+        thrusters: vec![],
         length: STAGE_LENGTH,
         radius: STAGE_RADIUS,
         separation_impulse: 0.0,
-        pmi: orbitx_vessel::stage::PMI_UNDEF,
-        max_gimbal: 0.0,
-        max_gimbal_rate: 0.0,
-        gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-    };
+        ..Default::default()
+    }
+    .with_fuel(FUEL_MASS);
 
     // 初始位置：地表 + 初始高度 + 半个级长度（级中心在半高处）。
     // 触地点在 body Y=-5，级中心在 Y=0，所以触地点比级中心低 5 m。

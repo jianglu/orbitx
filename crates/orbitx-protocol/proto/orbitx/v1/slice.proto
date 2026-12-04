@@ -1,0 +1,244 @@
+syntax = "proto3";
+package orbitx.v1;
+
+// Runtime → Client 遥测切片（够画 HUD + 自动分离判断）。
+message Slice {
+  uint64 sim_t = 1;
+  uint64 step_index = 2;
+  bool paused = 3;
+  double warp = 4;
+
+  string rocket_name = 5;
+  string active_name = 6;
+  bool launched = 7;
+  string crash_msg = 8;
+
+  double pitch_target = 9;
+  double yaw_target = 10;
+  double roll_target = 11;
+  double throttle_cmd = 12;
+  bool gravity_turn = 13;
+  // 发射门禁：true = 已解禁正常步进；false = 预发射 hold（恒返首帧）。
+  bool stepping = 14;
+  // RCS 开关状态（target 模式 R 键）与船是否有 RCS 组。
+  bool rcs_enabled = 15;
+  bool has_rcs = 16;
+
+  FocusTelem focus = 20;
+  LaunchpadTelem launchpad = 21;
+  OrbitTelem orbit = 22;
+  repeated StageTelem stages = 23;
+  AttitudeTelem attitude = 24;
+  // 已分离独立体遥测（每步随 Slice 推送；cli 本地切换观察）。
+  repeated FocusTelem detached = 25;
+  // 着陆成功终局消息（非空即终局；CLI 负责暂停）。
+  string landed_msg = 26;
+  // 发射失败终局消息（非空即终局；CLI 负责暂停）。
+  string launch_failed_msg = 27;
+
+  // --- P4.5 Godot solar / 渲染定向（field ≥40）---
+  // 焦点→太阳单位向量（主天体相对系）。
+  double sun_direction_x = 40;
+  double sun_direction_y = 41;
+  double sun_direction_z = 42;
+  // 地心相对焦点 [m]。
+  double earth_position_rel_focus_x = 43;
+  double earth_position_rel_focus_y = 44;
+  double earth_position_rel_focus_z = 45;
+  double earth_obliquity_deg = 46;
+  double earth_lan_deg = 47;
+  double earth_rotation_deg = 48;
+  // 星空对齐四元数：orbitx Quat 序 {vx,vy,vz,s}。
+  double starfield_qx = 49;
+  double starfield_qy = 50;
+  double starfield_qz = 51;
+  double starfield_qw = 52;
+  // 主天体体固→惯性，行主序 9。
+  repeated double planet_rot = 53;
+  // 本步发生分离、被拆走的 vessel 下标（Assembly.vessels 下标，与
+  // stages[].vessel_index 同口径）。语义（P45 修订）：分离事件 TTL 队列
+  // 全量 vessels 并集——窗口内每片重复携带，出队后才清空（不再是「仅分离
+  // 当步非空」的瞬态字段）。旧消费端拿并集可一次拆全部。
+  repeated uint32 separated_vessels = 54;
+  // 分离事件 TTL 队列快照（P45 拆级视觉权威通道）：队列内全部未过期事件。
+  // born_t_ms = 事件产生物理步的时间戳（runtime 由 born_step 派生）。消费端
+  // 对 vessels 去重（同事件跨多片重发只拆一次）。
+  repeated SeparationEvent separated_events = 55;
+  // NoseTo 目标机头方向（**惯性系**单位向量，3 元素；空 = 无目标）。
+  // 顶层字段（与 pitch_target 同级）：bridge slice_to_dict 顶层转发，
+  // Godot 经 planet_rot 变换到体固系后合成 HUD 目标鼻向。
+  repeated double nose_target = 56;
+  // 本拍是否有引导型姿态目标（TargetMode 驱动发令）。false = 纯直驱程序 /
+  // 手动 / 线性工作流——HUD 依此显示「无目标」，不把 pitch_target=0 当竖直目标。
+  bool has_attitude_target = 57;
+  // 爆炸事件队列（PLAN_2 结构解体；TTL 语义同 separated_events，消费端去重）。
+  repeated ExplosionEvent explosion_events = 58;
+  // 级段激活事件 TTL 队列快照（payload_satbus R-6；TTL 语义同 separated_events：
+  // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。stage = 机制名（S 序号，
+  // 全链不变）。
+  repeated StageActivated stage_activated_events = 59;
+}
+
+// 单次级段激活事件（payload_satbus R-6，队列元素）：主节点首次迁移 Active。
+message StageActivated {
+  // 事件产生物理步的时间戳 [ms]（runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 激活的级名（机制名，S 序号；呈现层经 caps display_name 映射，不经本键）。
+  string stage = 2;
+}
+
+// 单次爆炸事件（PLAN_2 结构解体）：一级 destroyed + VFX 触发。
+message ExplosionEvent {
+  // 事件产生物理步的时间戳 [ms]（sim_t 口径）。
+  uint64 born_t_ms = 1;
+  // 爆炸 vessel 下标（Assembly.vessels 下标口径）。
+  uint32 vessel = 2;
+  // 爆炸时刻 vessel 质心惯性位置 [m]（VFX 定位兜底）。
+  double pos_x = 3;
+  double pos_y = 4;
+  double pos_z = 5;
+}
+
+// 单次分离事件（队列元素）：一次 undock 拆走的 vessel 集合。
+message SeparationEvent {
+  // 事件产生物理步的时间戳 [ms]（sim_t 口径，runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 被拆走的 vessel 下标（Assembly.vessels 下标，与 stages[].vessel_index
+  // 同口径）。
+  repeated uint32 vessels = 2;
+}
+
+message FocusTelem {
+  bool is_primary = 1;
+  string display_name = 2;
+  uint32 vessel_index = 3;
+  double pos_x = 4;
+  double pos_y = 5;
+  double pos_z = 6;
+  double vel_x = 7;
+  double vel_y = 8;
+  double vel_z = 9;
+  double altitude = 10;
+  double speed = 11;
+  double v_vert = 12;
+  double v_horiz = 13;
+  double mass = 14;
+  double fuel = 15;
+  double fuel_pct = 16;
+  double thrust = 17;
+  double twr = 18;
+  double pitch = 19;
+  double yaw = 20;
+  double roll = 21;
+  double tip = 22;
+  // 对地速率增减率 d|speed|/dt [m/s²]（权威差分：runtime 逐切片对 primary
+  // 焦点计算，与 focus.speed 地速同源；HUD ACC 仪表真值）。
+  // 0.0 = 无有效差分（会话首片 / 焦点切换重锚 / 预发射 hold），勿当真零消费。
+  // detached 恒 0.0（未实现差分）。
+  double accel = 23;
+  EnvTelem env = 30;
+  // 姿态面板「当前」列。
+  double omega_x = 31;
+  double omega_y = 32;
+  double omega_z = 33;
+  double gimbal_pitch = 34;
+  double gimbal_yaw = 35;
+  double throttle = 36;
+  // 推力方向（船体系单位向量，WP1）：跨全簇推进器推力加权合成（含固定与
+  // 万向喷管），语义同 propulsion::current_dir（+Y 推力基向）；零推力回退
+  // (0,1,0)。Godot 消费端取负为排气向。
+  repeated double thrust_dir = 41;
+  // 体轴→惯性旋转矩阵，行主序 9（渲染主用；Euler 仍供 HUD）。
+  repeated double rot = 40;
+  // TVC 量程 [rad]：焦点级主推矢量引擎最大舵量（能力口径，与点火无关；
+  // Godot TVC 表盘满量程定标，分离切焦点随下一片自动重算）。
+  // 0 = 焦点级无矢量引擎（消费端保留默认量程）。
+  double gimbal_max = 42;
+  // 惯性地心速 |v| [m/s]（2026-11-23 评分口径同源）：speed = 地速（体固
+  // 表面相对，大气段仪表语义保留）；竞赛评分与目标速度 = 本字段（惯性系，
+  // COMPETITION_RULES.md §6「惯性地心速」）。proto3 缺省 0 = 旧 runtime
+  // 未填，消费端按 0 显示（兼容缺省，非哨兵）。
+  double speed_inertial = 43;
+  // 蒙皮温度 [K]（PLAN_2 集总热模型状态；谓词 skin_temp 数据源）。
+  double skin_temp_k = 44;
+}
+
+message EnvTelem {
+  double a_grav = 1;
+  double g_multiple = 2;
+  double mach = 3;
+  double density = 4;
+  double dynamic_pressure = 5;
+  double pressure = 6;
+  double thrust_atm_scale = 7;
+  double isp_eff = 8;
+  double drag_force = 9;
+  double cd_eff = 10;
+  double temperature = 11;
+  double sound_speed = 12;
+  double load_factor = 13;
+}
+
+message LaunchpadTelem {
+  double lat_deg = 1;
+  double lng_deg = 2;
+  double alt_m = 3;
+  bool launched = 4;
+}
+
+message OrbitTelem {
+  bool escaping = 1;
+  bool suborbital = 2;
+  double ap_alt = 3;
+  double pe_alt = 4;
+  double period_s = 5;
+  double energy_mj_kg = 6;
+  // HUD 分支（对齐旧 cli）：0=仅亚轨道提示；1=显示 Ap/Pe/Period；2=逃逸。
+  uint32 hud_mode = 7;
+  // 纬度幅角 u = ω + ν [deg]，[0, 360)（C3b：任务二圈判定——逐帧最小角差
+  // 累积；圆轨 ω=0 口径；逃逸/亚轨道仍填，消费方自行取舍）。
+  double arg_latitude_deg = 8;
+}
+
+message StageTelem {
+  string name = 1;
+  double fuel_pct = 2;
+  bool active = 3;
+  bool detached = 4;
+  bool crashed = 5;
+  bool firing = 6;
+  bool empty_fuel = 7;
+  bool strap_on = 8;
+  // 剩余燃料质量 [kg]（级表数字用；fuel_pct 仍供进度条）。
+  double fuel = 9;
+  // Assembly.vessels 下标（级表可重排显示；/View 跟此字段）。
+  uint32 vessel_index = 10;
+  // 实际推力开度 0..1（thrusters level 逐拍采样，供尾焰等可视化）。
+  double throttle = 11;
+  // 逐 vessel RCS 轴电平（payload_satbus R-7；带符号 bang-bang ∈ {−1,0,+1}，
+  // 真值 = 正负组 get_group_level 之差；符号约定表冻结于架构文档 §2.2：
+  // rot_x +1 → AttBankRight、rot_y +1 → AttPitchUp、rot_z +1 → AttYawRight、
+  // lin_x +1 → AttRight、lin_y +1 → AttUp、lin_z +1 → AttForward；Godot puff
+  // 镜像经 WB-15 对拍钉死）。proto3 缺省 0 = 无 RCS / 旧 runtime 未填。
+  double rcs_rot_x = 12;
+  double rcs_rot_y = 13;
+  double rcs_rot_z = 14;
+  double rcs_lin_x = 15;
+  double rcs_lin_y = 16;
+  double rcs_lin_z = 17;
+}
+
+message AttitudeTelem {
+  double pitch = 1;
+  double yaw = 2;
+  double roll = 3;
+  double pitch_target = 4;
+  double yaw_target = 5;
+  double roll_target = 6;
+  double omega_x = 7;
+  double omega_y = 8;
+  double omega_z = 9;
+  double throttle = 10;
+  double gimbal_pitch = 11;
+  double gimbal_yaw = 12;
+}

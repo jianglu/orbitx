@@ -3,10 +3,9 @@
 //! 从 Orbiter 源码目录读取 `.dat` 文件（路径通过环境变量或默认路径配置）。
 
 use orbitx_ephemeris::{ElpModel, Series, VsopModel};
+use orbitx_math::polar_to_cartesian;
 use std::io::BufReader;
 use std::path::PathBuf;
-
-use crate::bridge::AU_METERS;
 
 /// J2000 历元的 MJD。
 pub const MJD2000: f64 = 51_544.5;
@@ -114,7 +113,7 @@ pub struct Simulation {
 impl Simulation {
     /// 加载所有历表数据。
     ///
-    /// 从 Orbiter 源码目录 `Src/Celbody/Vsop87/Data/` 读取 `.dat` 文件。
+    /// 从 `assets/orbitx-data`（或 `ORBITX_EPHEMERIS_DATA`）读取历表 `.dat`。
     pub fn new() -> Self {
         let vsop_dir = find_vsop_dir();
         let mut vsop_models: Vec<Option<VsopModel>> = Vec::with_capacity(BODIES.len());
@@ -288,26 +287,6 @@ impl Default for Simulation {
     }
 }
 
-/// 极坐标（经度、纬度、半径 AU）→ 直角坐标（米，左手系）。
-///
-/// VSOP87 series B 约定：
-/// - 经度 l = 在黄道面内的角度（从 x 轴起）
-/// - 纬度 b = 黄纬（从黄道面起）
-/// - 半径 r = 到太阳的距离（AU）
-///
-/// 直角坐标（左手系）：
-/// - x = r*cos(b)*cos(l)
-/// - y = r*sin(b)（黄道北极方向）
-/// - z = r*cos(b)*sin(l)
-fn polar_to_cartesian(l: f64, b: f64, r_au: f64) -> [f64; 3] {
-    let r = r_au * AU_METERS;
-    let cosb = b.cos();
-    let cosl = l.cos();
-    let sinl = l.sin();
-    let sinb = b.sin();
-    [r * cosb * cosl, r * sinb, r * cosb * sinl]
-}
-
 /// 近似公转周期（天）。
 fn approximate_period(name: &str) -> f64 {
     match name {
@@ -323,29 +302,32 @@ fn approximate_period(name: &str) -> f64 {
     }
 }
 
-/// 查找 Orbiter 源码中的 VSOP87 数据目录。
-fn find_vsop_dir() -> PathBuf {
-    // 尝试从环境变量获取。
-    if let Ok(path) = std::env::var("ORBITER_SRC") {
-        let p = PathBuf::from(path)
-            .join("Src")
-            .join("Celbody")
-            .join("Vsop87")
-            .join("Data");
-        if p.exists() {
-            return p;
-        }
+/// 解析历表数据根（`assets/orbitx-data` 形态；不回落 `../orbiter`）。
+fn resolve_ephemeris_data() -> PathBuf {
+    if let Ok(path) = std::env::var("ORBITX_EPHEMERIS_DATA") {
+        return PathBuf::from(path);
     }
 
-    // 默认：orbitx 的兄弟目录 orbiter。
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("orbiter")
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("orbitx-data");
+    if bundled.join("Src/Celbody/Vsop87/Data").exists() {
+        return bundled;
+    }
+
+    let cwd = PathBuf::from("assets/orbitx-data");
+    if cwd.join("Src/Celbody/Vsop87/Data").exists() {
+        return cwd;
+    }
+
+    bundled
+}
+
+/// 查找 VSOP87 数据目录。
+fn find_vsop_dir() -> PathBuf {
+    resolve_ephemeris_data()
         .join("Src")
         .join("Celbody")
         .join("Vsop87")
@@ -354,29 +336,12 @@ fn find_vsop_dir() -> PathBuf {
 
 /// 查找 ELP82 数据文件路径。
 fn find_elp_path() -> PathBuf {
-    if let Ok(path) = std::env::var("ORBITER_SRC") {
-        let p = PathBuf::from(path)
-            .join("Src")
-            .join("Celbody")
-            .join("Moon")
-            .join("Config")
-            .join("Moon")
-            .join("Data")
-            .join("ELP82.dat");
-        if p.exists() {
-            return p;
-        }
+    let root = resolve_ephemeris_data();
+    let primary = root.join("Src").join("Celbody").join("Moon").join("ELP82.dat");
+    if primary.exists() {
+        return primary;
     }
-
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("orbiter")
-        .join("Src")
+    root.join("Src")
         .join("Celbody")
         .join("Moon")
         .join("Config")

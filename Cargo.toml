@@ -6,6 +6,7 @@ members = [
     "crates/orbitx-ephemeris",
     "crates/orbitx-ephemeris-ffi",
     "crates/orbitx-dynamics",
+    "crates/orbitx-environment",
     "crates/orbitx-dynamics-ffi",
     "crates/orbitx-scene",
     "crates/orbitx-orrery",
@@ -13,6 +14,9 @@ members = [
     "crates/orbitx-launch",
     "crates/orbitx-vessel",
     "crates/orbitx-cli",
+    "crates/orbitx-controller",
+    "crates/orbitx-runtime",
+    "crates/orbitx-protocol",
     "crates/orbitx-config",
     "crates/orbitx-demo-aero",
     "crates/orbitx-demo-landing",
@@ -20,6 +24,9 @@ members = [
     "crates/orbitx-render",
     "crates/orbitx-gfx-hud",
     "crates/orbitx-app",
+    "crates/orbitx-surface",
+    "crates/orbitx-recorder",
+    "crates/orbitx-flightplayer",
 ]
 
 [workspace.package]
@@ -35,6 +42,7 @@ orbitx-math-ffi = { path = "crates/orbitx-math-ffi" }
 orbitx-ephemeris = { path = "crates/orbitx-ephemeris" }
 orbitx-ephemeris-ffi = { path = "crates/orbitx-ephemeris-ffi" }
 orbitx-dynamics = { path = "crates/orbitx-dynamics" }
+orbitx-environment = { path = "crates/orbitx-environment" }
 orbitx-dynamics-ffi = { path = "crates/orbitx-dynamics-ffi" }
 orbitx-viewer = { path = "crates/orbitx-orrery" }
 orbitx-scene = { path = "crates/orbitx-scene" }
@@ -42,6 +50,9 @@ orbitx-flight = { path = "crates/orbitx-flight" }
 orbitx-launch = { path = "crates/orbitx-launch" }
 orbitx-vessel = { path = "crates/orbitx-vessel" }
 orbitx-cli = { path = "crates/orbitx-cli" }
+orbitx-controller = { path = "crates/orbitx-controller" }
+orbitx-runtime = { path = "crates/orbitx-runtime" }
+orbitx-protocol = { path = "crates/orbitx-protocol" }
 orbitx-config = { path = "crates/orbitx-config" }
 orbitx-demo-aero = { path = "crates/orbitx-demo-aero" }
 orbitx-demo-landing = { path = "crates/orbitx-demo-landing" }
@@ -49,8 +60,12 @@ orbitx-demo-orrery = { path = "crates/orbitx-demo-orrery" }
 orbitx-render = { path = "crates/orbitx-render" }
 orbitx-gfx-hud = { path = "crates/orbitx-gfx-hud" }
 orbitx-app = { path = "crates/orbitx-app" }
+orbitx-surface = { path = "crates/orbitx-surface" }
+orbitx-recorder = { path = "crates/orbitx-recorder" }
+orbitx-flightplayer = { path = "crates/orbitx-flightplayer" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+serde_json = "1"
 ratatui = "0.30"
 crossterm = "0.29"
 proptest = "1"
@@ -65,6 +80,18 @@ glam = "0.29"
 bytemuck = "1"
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+flume = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+clap = { version = "4", features = ["derive"] }
+tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "local-time"] }
+tracing-appender = "0.2"
+tracing-log = "0.2"
+ciborium = "0.2"
+zstd = "0.13"
+bytes = "1"
+zenoh = { version = "1.4", features = ["shared-memory"] }
+prost = "0.13"
 
 [profile.release]
 opt-level = 3

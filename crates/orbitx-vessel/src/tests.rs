@@ -1,10 +1,23 @@
 #[cfg(test)]
 mod tests {
     use crate::*;
-    use orbitx_math::StateVectors;
+    use orbitx_math::{StateVectors, Vec3};
 
     fn falcon9() -> Vec<StageSpec> {
         presets::falcon9()
+    }
+
+    fn tvc_thruster(thrust: f64, pos: Vec3, max_gimbal: f64, max_gimbal_rate: f64) -> ThrusterSpec {
+        ThrusterSpec {
+            pos,
+            dir: Vec3::new(0.0, 1.0, 0.0),
+            thrust,
+            isp: 300.0,
+            max_gimbal,
+            max_gimbal_rate,
+            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
+            ..Default::default()
+        }
     }
 
     /// 断言两个 Assembly 的活动级状态在所有分量上逐位（bit）相等。
@@ -40,18 +53,14 @@ mod tests {
 
     /// 断言两个 Assembly 的燃料质量逐位相等（所有级）。
     fn assert_fuel_identical(a: &Assembly, b: &Assembly, ctx: &str) {
-        assert_eq!(
-            a.vessels.len(),
-            b.vessels.len(),
-            "{ctx}: 级数不一致"
-        );
+        assert_eq!(a.vessels.len(), b.vessels.len(), "{ctx}: 级数不一致");
         for (i, (va, vb)) in a.vessels.iter().zip(b.vessels.iter()).enumerate() {
             assert_eq!(
-                va.fuel_mass.to_bits(),
-                vb.fuel_mass.to_bits(),
+                va.fuel_mass().to_bits(),
+                vb.fuel_mass().to_bits(),
                 "{ctx}: 第{i}级燃料不一致: {} vs {}",
-                va.fuel_mass,
-                vb.fuel_mass
+                va.fuel_mass(),
+                vb.fuel_mass()
             );
         }
     }
@@ -69,6 +78,18 @@ mod tests {
             asm.total_mass(),
             expected
         );
+    }
+
+    #[test]
+    fn falcon9_s1_loads_grid_fins() {
+        let spec = falcon9();
+        assert_eq!(spec[0].lifting_surfaces.len(), 4);
+        assert_eq!(
+            spec[0].lifting_surfaces[0].kind,
+            orbitx_dynamics::FinKind::Grid
+        );
+        let asm = Assembly::new(&spec, StateVectors::default());
+        assert_eq!(asm.vessels[0].lifting_surfaces.len(), 4);
     }
 
     #[test]
@@ -109,10 +130,16 @@ mod tests {
     #[test]
     fn fuel_consumption() {
         let mut asm = Assembly::new(&falcon9(), StateVectors::default());
+        // 本测试验证瞬时满推下的真空质量流；关掉斜坡以免平均开度 < 1。
+        for v in &mut asm.vessels {
+            for t in &mut v.thrusters {
+                t.throttle_rate = 0.0;
+            }
+        }
         asm.set_throttle(1.0);
         let fuel_before = asm.total_fuel();
         // 1 秒，无引力。
-        asm.step(1.0, &[]);
+        asm.step(1.0, StepEnv::primary0(&[]));
         let fuel_after = asm.total_fuel();
         assert!(
             fuel_after < fuel_before,
@@ -120,8 +147,9 @@ mod tests {
             fuel_before,
             fuel_after
         );
-        // 消耗率 = thrust / (isp * g0) = 7607000 / (282 * 9.80665) ≈ 2753.8 kg/s
-        let expected_rate = 7_607_000.0 / (282.0 * thruster::G0);
+        // 真空：9 × Merlin 914 kN / Isp 311 s（无大气时 p=0）
+        let thrust_vac = 9.0 * 914_000.0;
+        let expected_rate = thrust_vac / (311.0 * thruster::G0);
         let actual_rate = fuel_before - fuel_after;
         let rel_err = (actual_rate - expected_rate).abs() / expected_rate;
         // RK4 积分 + 燃料在步末一次性扣除，与连续消耗有轻微差异。
@@ -162,6 +190,7 @@ mod tests {
         for v in &asm.vessels {
             if !v.detached {
                 for t in &v.thrusters {
+                    assert!(t.level_cmd <= 1.0);
                     assert!(t.level <= 1.0);
                 }
             }
@@ -214,19 +243,18 @@ mod tests {
         let spec = StageSpec {
             name: "test",
             dry_mass: 1000.0,
-            fuel_mass: 5000.0,
-            thrust: 200_000.0, // 推力足以产生明显力矩
-            isp: 300.0,
-            engine_dir: Vec3::new(0.0, 1.0, 0.0),
-            engine_pos: Vec3::new(0.0, -5.0, 0.0), // 发动机在尾部
+            thrusters: vec![tvc_thruster(
+                200_000.0,
+                Vec3::new(0.0, -5.0, 0.0),
+                0.2,
+                100.0,
+            )],
             length: 10.0,
             radius: 1.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0), // 用默认推断
-            max_gimbal: 0.2,
-            max_gimbal_rate: 100.0, // 无速率限制，立即到位
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
+            ..Default::default()
+        }
+        .with_fuel(5000.0);
         let mut asm = Assembly::new(
             &[spec],
             StateVectors {
@@ -246,7 +274,7 @@ mod tests {
         }
         let omega_before = asm.vessels[0].state.omega.x;
         // 积分 0.5 秒（无引力体，纯推力力矩）。
-        asm.step(0.5, &[]);
+        asm.step(0.5, StepEnv::primary0(&[]));
         let omega_after = asm.vessels[0].state.omega.x;
         assert!(
             omega_after.abs() > omega_before.abs(),
@@ -268,19 +296,13 @@ mod tests {
         let spec = StageSpec {
             name: "test",
             dry_mass: 1000.0,
-            fuel_mass: 5000.0,
-            thrust: 200_000.0,
-            isp: 300.0,
-            engine_dir: Vec3::new(0.0, 1.0, 0.0),
-            engine_pos: Vec3::new(0.0, -5.0, 0.0),
+            thrusters: vec![tvc_thruster(200_000.0, Vec3::new(0.0, -5.0, 0.0), 0.2, 0.0)],
             length: 10.0,
             radius: 1.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.2,
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
+            ..Default::default()
+        }
+        .with_fuel(5000.0);
         let mut asm = Assembly::new(
             &[spec],
             StateVectors {
@@ -293,7 +315,7 @@ mod tests {
         );
         asm.set_throttle(1.0);
         // gimbal 保持 0（默认）。
-        asm.step(0.5, &[]);
+        asm.step(0.5, StepEnv::primary0(&[]));
         let omega = asm.vessels[0].state.omega;
         assert!(
             omega.length() < 1e-9,
@@ -307,22 +329,18 @@ mod tests {
     #[test]
     fn vertical_thrust_accelerates_upward() {
         use orbitx_math::{cross, dot, mul, Matrix3, Quat, Vec3};
-        let spec = StageSpec {
-            name: "test",
-            dry_mass: 1000.0,
-            fuel_mass: 5000.0,
-            thrust: 200_000.0,
-            isp: 300.0,
-            engine_dir: Vec3::new(0.0, 1.0, 0.0), // 推力朝头部
-            engine_pos: Vec3::new(0.0, -5.0, 0.0),
-            length: 10.0,
-            radius: 1.0,
-            separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.0, // 无 TVC，纯垂直
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
+        let spec = StageSpec::with_single_thruster(
+            "test",
+            1000.0,
+            5000.0,
+            200_000.0,
+            300.0,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            1.0,
+            0.0,
+        );
         // 发射点在 +Z 轴：pos=(0,0,Re)，径向 up=+Z。
         let pos = Vec3::new(0.0, 0.0, 6_371_000.0);
         let up = pos * (1.0 / pos.length());
@@ -331,9 +349,7 @@ mod tests {
         let bx = cross(up, ref_axis).unit();
         let bz = cross(bx, up).unit();
         let by = up;
-        let rot = Matrix3::new(
-            bx.x, by.x, bz.x, bx.y, by.y, bz.y, bx.z, by.z, bz.z,
-        );
+        let rot = Matrix3::new(bx.x, by.x, bz.x, bx.y, by.y, bz.y, bx.z, by.z, bz.z);
         let q = Quat::from_matrix(rot);
 
         let mut asm = Assembly::new(
@@ -347,7 +363,7 @@ mod tests {
             },
         );
         asm.set_throttle(1.0);
-        asm.step(1.0, &[]); // 无引力，纯推力
+        asm.step(1.0, StepEnv::primary0(&[])); // 无引力，纯推力
 
         let vel = asm.vessels[0].state.vel;
         let v_radial = dot(vel, up);
@@ -359,11 +375,7 @@ mod tests {
         );
         // 切向分量应接近零（无水平漂移）。
         let v_tan = vel - up * v_radial;
-        assert!(
-            v_tan.length() < 1.0,
-            "不应有显著水平速度: {:?}",
-            v_tan
-        );
+        assert!(v_tan.length() < 1.0, "不应有显著水平速度: {:?}", v_tan);
         // 角速度应保持零（推力对准质心）。
         assert!(
             asm.vessels[0].state.omega.length() < 1e-6,
@@ -380,28 +392,25 @@ mod tests {
         let spec = StageSpec {
             name: "test",
             dry_mass: 1000.0,
-            fuel_mass: 5000.0,
-            thrust: 200_000.0,
-            isp: 300.0,
-            engine_dir: Vec3::new(0.0, 1.0, 0.0),
-            engine_pos: Vec3::new(0.0, -5.0, 0.0),
+            thrusters: vec![tvc_thruster(
+                200_000.0,
+                Vec3::new(0.0, -5.0, 0.0),
+                0.2,
+                100.0,
+            )],
             length: 10.0,
             radius: 1.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.2,
-            max_gimbal_rate: 100.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
+            ..Default::default()
+        }
+        .with_fuel(5000.0);
         let pos = Vec3::new(0.0, 0.0, 6_371_000.0);
         let up = pos * (1.0 / pos.length());
         let ref_axis = Vec3::new(0.0, 1.0, 0.0);
         let bx = cross(up, ref_axis).unit();
         let bz = cross(bx, up).unit();
         let by = up;
-        let rot = Matrix3::new(
-            bx.x, by.x, bz.x, bx.y, by.y, bz.y, bx.z, by.z, bz.z,
-        );
+        let rot = Matrix3::new(bx.x, by.x, bz.x, bx.y, by.y, bz.y, bx.z, by.z, bz.z);
         let q = Quat::from_matrix(rot);
 
         let mut asm = Assembly::new(
@@ -433,7 +442,7 @@ mod tests {
         }
         // 积分若干步让姿态演化。
         for _ in 0..10 {
-            asm.step(0.05, &[]);
+            asm.step(0.05, StepEnv::primary0(&[]));
         }
         let pitch1 = pitch_of(&asm);
         assert!(
@@ -460,15 +469,17 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         let dt = 0.05_f64;
 
         let mut a1 = mk();
         let mut a2 = mk();
         for _ in 0..100 {
-            a1.step(dt, &[earth.clone()]);
-            a2.step(dt, &[earth.clone()]);
+            a1.step(dt, StepEnv::primary0(&[earth.clone()]));
+            a2.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         assert_states_identical(&a1, &a2, "固定步长垂直飞行");
         assert_fuel_identical(&a1, &a2, "固定步长垂直飞行");
@@ -510,15 +521,17 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         let dt = 0.05_f64;
 
         let mut a1 = mk();
         let mut a2 = mk();
         for _ in 0..60 {
-            a1.step(dt, &[earth.clone()]);
-            a2.step(dt, &[earth.clone()]);
+            a1.step(dt, StepEnv::primary0(&[earth.clone()]));
+            a2.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         assert_states_identical(&a1, &a2, "TVC 活跃姿态演化");
     }
@@ -538,7 +551,9 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         // 变步长序列：模拟 1x → 2x → 0.5x 切换。
         let dt_seq = [0.05, 0.05, 0.1, 0.1, 0.025, 0.05, 0.1, 0.025, 0.05, 0.05];
@@ -547,8 +562,8 @@ mod tests {
         let mut a2 = mk();
         for &dt in &dt_seq {
             for _ in 0..10 {
-                a1.step(dt, &[earth.clone()]);
-                a2.step(dt, &[earth.clone()]);
+                a1.step(dt, StepEnv::primary0(&[earth.clone()]));
+                a2.step(dt, StepEnv::primary0(&[earth.clone()]));
             }
         }
         assert_states_identical(&a1, &a2, "变步长序列");
@@ -569,15 +584,17 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         let dt = 0.05_f64;
 
         let mut a1 = mk();
         let mut a2 = mk();
         for i in 0..200 {
-            a1.step(dt, &[earth.clone()]);
-            a2.step(dt, &[earth.clone()]);
+            a1.step(dt, StepEnv::primary0(&[earth.clone()]));
+            a2.step(dt, StepEnv::primary0(&[earth.clone()]));
             // 在相同时机分离。
             if i == 50 || i == 120 {
                 a1.separate_stage();
@@ -598,7 +615,9 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         let dt = 0.05_f64;
         let presets: Vec<(&str, Vec<StageSpec>)> = vec![
@@ -614,8 +633,8 @@ mod tests {
             let mut a1 = mk();
             let mut a2 = mk();
             for _ in 0..80 {
-                a1.step(dt, &[earth.clone()]);
-                a2.step(dt, &[earth.clone()]);
+                a1.step(dt, StepEnv::primary0(&[earth.clone()]));
+                a2.step(dt, StepEnv::primary0(&[earth.clone()]));
             }
             assert_states_identical(&a1, &a2, name);
             assert_fuel_identical(&a1, &a2, name);
@@ -632,7 +651,9 @@ mod tests {
             pos: Vec3::ZERO,
             mass: 5.972e24,
             size: 6_371_000.0,
-            jcoeff: vec![], rotation: None, pines: None,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
         };
         let dt = 0.05_f64;
         let spec = falcon9();
@@ -641,7 +662,7 @@ mod tests {
         let mut a1 = Assembly::new(&spec, StateVectors::default());
         a1.set_throttle(1.0);
         for _ in 0..50 {
-            a1.step(dt, &[earth.clone()]);
+            a1.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         let snapshot = a1.vessels[0].state;
 
@@ -649,7 +670,7 @@ mod tests {
         let mut a2 = Assembly::new(&spec, StateVectors::default());
         a2.set_throttle(1.0);
         for _ in 0..50 {
-            a2.step(dt, &[earth.clone()]);
+            a2.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         assert_states_identical(&a1, &a2, "重建后轨迹");
         let _ = snapshot;
@@ -660,10 +681,10 @@ mod tests {
     /// Falcon 9 完整上升（含气动），不崩溃。
     #[test]
     fn falcon9_full_ascent_with_aero() {
-        use orbitx_dynamics::GravBody;
-        use orbitx_math::{Vec3, Matrix3, Quat, cross, dot};
         use crate::aero::{DragElement, ExponentialAtmosphere};
         use crate::touchdown::TouchdownVertex;
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{cross, dot, Matrix3, Quat, Vec3};
 
         let pos = Vec3::new(0.0, 0.0, 6_371_000.0);
         let up = pos * (1.0 / pos.length());
@@ -673,12 +694,19 @@ mod tests {
         let rot = Matrix3::new(bx.x, up.x, bz.x, bx.y, up.y, bz.y, bx.z, up.z, bz.z);
         let q = Quat::from_matrix(rot);
 
-        let mut asm = Assembly::new(&falcon9(), StateVectors {
-            pos, vel: Vec3::ZERO, omega: Vec3::ZERO, r: rot, q,
-        });
+        let mut asm = Assembly::new(
+            &falcon9(),
+            StateVectors {
+                pos,
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: rot,
+                q,
+            },
+        );
         // 配置气动：简单阻力元件。
         for v in &mut asm.vessels {
-            v.dragels.push(DragElement { ref_pos: Vec3::ZERO, cd: 0.3, area: 10.0 });
+            v.dragels.push(DragElement::constant(Vec3::ZERO, 0.3, 10.0));
             v.cross_section = Vec3::new(1.0, 10.0, 1.0);
             v.rdrag = Vec3::new(1.0, 0.1, 1.0);
         }
@@ -686,12 +714,19 @@ mod tests {
         asm.planet_radius = 6_371_000.0;
 
         asm.set_throttle(1.0);
-        let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: 6_371_000.0, jcoeff: vec![], rotation: None, pines: None };
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
         let dt = 0.05;
 
         // 运行 200 步（10 秒）——不应崩溃。
         for _ in 0..200 {
-            asm.step(dt, &[earth.clone()]);
+            asm.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         // 高度应增加（推力 > 重力 + 阻力）。
         let alt = asm.vessels[asm.active].state.pos.length() - 6_371_000.0;
@@ -701,27 +736,21 @@ mod tests {
     /// 再入时气动减速：有阻力 vs 无阻力对照。
     #[test]
     fn reentry_deceleration() {
-        use orbitx_dynamics::GravBody;
-        use orbitx_math::{Vec3, Matrix3, Quat};
         use crate::aero::{DragElement, ExponentialAtmosphere};
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{Matrix3, Quat, Vec3};
 
         // 单级，无推力，从 30 km 以 1000 m/s 水平速度。
         let spec = StageSpec {
             name: "reentry",
             dry_mass: 10000.0,
-            fuel_mass: 0.0,
-            thrust: 0.0,
-            isp: 0.0,
-            engine_dir: Vec3::ZERO,
-            engine_pos: Vec3::ZERO,
+            thrusters: vec![],
             length: 10.0,
             radius: 2.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.0,
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
+            ..Default::default()
+        }
+        .with_fuel(0.0);
         let init_state = StateVectors {
             pos: Vec3::new(0.0, 0.0, 6_371_000.0 + 30_000.0),
             vel: Vec3::new(1000.0, 0.0, -50.0),
@@ -732,7 +761,9 @@ mod tests {
 
         // 有阻力版本。
         let mut asm_aero = Assembly::new(&[spec.clone()], init_state);
-        asm_aero.vessels[0].dragels.push(DragElement { ref_pos: Vec3::ZERO, cd: 0.5, area: 5.0 });
+        asm_aero.vessels[0]
+            .dragels
+            .push(DragElement::constant(Vec3::ZERO, 0.5, 5.0));
         asm_aero.vessels[0].cross_section = Vec3::new(1.0, 5.0, 1.0);
         asm_aero.vessels[0].rdrag = Vec3::new(1.0, 0.1, 1.0);
         asm_aero.atmosphere = Some(Box::new(ExponentialAtmosphere::earth()));
@@ -742,12 +773,19 @@ mod tests {
         let mut asm_no_aero = Assembly::new(&[spec.clone()], init_state);
         // 不配置大气。
 
-        let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: 6_371_000.0, jcoeff: vec![], rotation: None, pines: None };
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
         let dt = 0.01;
 
         for _ in 0..3000 {
-            asm_aero.step(dt, &[earth.clone()]);
-            asm_no_aero.step(dt, &[earth.clone()]);
+            asm_aero.step(dt, StepEnv::primary0(&[earth.clone()]));
+            asm_no_aero.step(dt, StepEnv::primary0(&[earth.clone()]));
             let alt = asm_aero.vessels[0].state.pos.length() - 6_371_000.0;
             if alt < 0.0 || alt > 200_000.0 {
                 break;
@@ -765,149 +803,364 @@ mod tests {
     /// RCS 姿态控制产生角速度。
     #[test]
     fn rcs_attitude_hold() {
-        use orbitx_dynamics::GravBody;
-        use orbitx_math::{Vec3, Matrix3, Quat};
         use crate::rcs::{add_default_rcs, set_attitude_rot, RotAxis};
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{Matrix3, Quat, Vec3};
 
         let spec = StageSpec {
             name: "rcs-test",
             dry_mass: 5000.0,
-            fuel_mass: 5000.0,
-            thrust: 0.0,
-            isp: 0.0,
-            engine_dir: Vec3::ZERO,
-            engine_pos: Vec3::ZERO,
+            thrusters: vec![],
             length: 10.0,
             radius: 1.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.0,
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
-        let mut asm = Assembly::new(&[spec], StateVectors {
-            pos: Vec3::new(0.0, 0.0, 6_371_000.0),
-            vel: Vec3::ZERO,
-            omega: Vec3::ZERO,
-            r: Matrix3::IDENTITY,
-            q: Quat::IDENTITY,
-        });
+            ..Default::default()
+        }
+        .with_fuel(5000.0);
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, 6_371_000.0),
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: Matrix3::IDENTITY,
+                q: Quat::IDENTITY,
+            },
+        );
         add_default_rcs(&mut asm.vessels[0], 5.0, 10_000.0);
         set_attitude_rot(&mut asm.vessels[0], RotAxis::Pitch, 1.0);
 
-        let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: 6_371_000.0, jcoeff: vec![], rotation: None, pines: None };
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
         let dt = 0.05;
         for _ in 0..20 {
-            asm.step(dt, &[earth.clone()]);
+            asm.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         let omega = asm.vessels[0].state.omega;
         // RCS 俯仰应产生角速度。
-        assert!(omega.x.abs() > 1e-6, "RCS 应产生角速度: omega = {:?}", omega);
+        assert!(
+            omega.x.abs() > 1e-6,
+            "RCS 应产生角速度: omega = {:?}",
+            omega
+        );
     }
 
-    /// 多储箱独立消耗。
+    /// 级内罐池按质量比例分摊消耗。
     #[test]
-    fn multi_tank_independent_consumption() {
-        use orbitx_dynamics::GravBody;
-        use orbitx_math::{Vec3, Matrix3, Quat};
+    fn multi_tank_pool_proportional_consumption() {
         use crate::fuel::PropellantTank;
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{Matrix3, Quat, Vec3};
 
-        let spec = StageSpec {
-            name: "multi-tank",
-            dry_mass: 5000.0,
-            fuel_mass: 0.0, // 不用旧式 fuel_mass
-            thrust: 100_000.0,
-            isp: 300.0,
-            engine_dir: Vec3::new(0.0, 1.0, 0.0),
-            engine_pos: Vec3::new(0.0, -5.0, 0.0),
-            length: 10.0,
-            radius: 1.0,
-            separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.0,
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
-        let mut asm = Assembly::new(&[spec], StateVectors {
-            pos: Vec3::new(0.0, 0.0, 6_371_000.0),
-            vel: Vec3::ZERO,
-            omega: Vec3::ZERO,
-            r: Matrix3::IDENTITY,
-            q: Quat::IDENTITY,
-        });
-        // 添加两个储箱，推进器从 tank 0 消耗。
-        asm.vessels[0].tanks.push(PropellantTank::new(0, 500.0, 1.0));
-        asm.vessels[0].tanks.push(PropellantTank::new(1, 300.0, 1.0));
-        asm.vessels[0].thrusters[0].tank_id = Some(0);
+        let spec = StageSpec::with_single_thruster(
+            "multi-tank",
+            5000.0,
+            0.0,
+            100_000.0,
+            300.0,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            1.0,
+            0.0,
+        );
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, 6_371_000.0),
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: Matrix3::IDENTITY,
+                q: Quat::IDENTITY,
+            },
+        );
+        let i0 = Vec3::new(1.0e3, 1.0e2, 1.0e3);
+        asm.vessels[0].tanks = vec![
+            PropellantTank::new(0, 500.0, Vec3::new(0.0, 1.0, 0.0), i0, 1.0),
+            PropellantTank::new(1, 300.0, Vec3::new(0.0, -1.0, 0.0), i0, 1.0),
+        ];
+        asm.vessels[0].refresh_pmi();
 
         asm.set_throttle(1.0);
-        let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: 6_371_000.0, jcoeff: vec![], rotation: None, pines: None };
-        asm.step(1.0, &[earth.clone()]);
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
+        let m0 = asm.vessels[0].tanks[0].mass;
+        let m1 = asm.vessels[0].tanks[1].mass;
+        asm.step(1.0, StepEnv::primary0(&[earth.clone()]));
 
-        // Tank 0 应减少，tank 1 不变。
-        assert!(asm.vessels[0].tanks[0].mass < 500.0, "tank 0 应消耗燃料");
-        assert!((asm.vessels[0].tanks[1].mass - 300.0).abs() < 1e-6, "tank 1 不应消耗");
+        let d0 = m0 - asm.vessels[0].tanks[0].mass;
+        let d1 = m1 - asm.vessels[0].tanks[1].mass;
+        assert!(d0 > 0.0 && d1 > 0.0, "两罐均应消耗: d0={d0} d1={d1}");
+        // 比例 ≈ 500:300
+        let ratio = d0 / d1;
+        assert!(
+            (ratio - 500.0 / 300.0).abs() < 0.05,
+            "应按质量比例分摊: ratio={ratio}"
+        );
+    }
+
+    /// 燃料不足时整级推力统一折扣。
+    #[test]
+    fn fuel_limited_thrust_scale() {
+        use orbitx_math::Vec3;
+        let spec = StageSpec::with_single_thruster(
+            "starve",
+            1000.0,
+            1.0, // 仅 1 kg 燃料
+            100_000.0,
+            300.0,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            1.0,
+            0.0,
+        );
+        let mut v = Vessel::from_spec(0, &spec, StateVectors::default());
+        v.set_throttle(1.0);
+        let dt = 1.0; // 名义耗油远大于 1 kg → s < 1
+        let s = v.fuel_thrust_scale(0.0, dt);
+        assert!(s > 0.0 && s < 1.0, "应折扣: s={s}");
+        let mdot = v.mass_flow_rate(0.0);
+        assert!((s * mdot * dt - v.fuel_mass()).abs() < 1e-9);
+    }
+
+    /// 真空火箭方程 Δv 回归（整步冻结、固定 dt）。
+    #[test]
+    fn rocket_equation_delta_v() {
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{Matrix3, Quat, Vec3};
+
+        let isp = 300.0;
+        let dry = 1000.0;
+        let fuel = 1000.0;
+        let thrust = 50_000.0;
+        let spec = StageSpec::with_single_thruster(
+            "dv",
+            dry,
+            fuel,
+            thrust,
+            isp,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            1.0,
+            0.0,
+        );
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, 1.0e12), // 远离引力体，近似真空自由空间
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: Matrix3::IDENTITY,
+                q: Quat::IDENTITY,
+            },
+        );
+        asm.set_throttle(1.0);
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 1.0, // 可忽略
+            size: 1.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
+        let m0 = asm.vessels[0].mass();
+        let dt = 0.02;
+        for _ in 0..500 {
+            // 烧完约一半燃料
+            if asm.vessels[0].fuel_mass() < fuel * 0.5 {
+                break;
+            }
+            asm.step(dt, StepEnv::primary0(&[earth.clone()]));
+        }
+        let m1 = asm.vessels[0].mass();
+        let dv = asm.vessels[0].state.vel.length();
+        let g0 = 9.80665;
+        let expected = isp * g0 * (m0 / m1).ln();
+        assert!(
+            (dv - expected).abs() / expected < 0.05,
+            "Δv={dv} expected≈{expected} (5% band)"
+        );
+    }
+
+    /// 烧耗后质心向干质心漂移。
+    #[test]
+    fn com_drifts_toward_dry_center() {
+        use orbitx_math::Vec3;
+        let spec = StageSpec::with_single_thruster(
+            "com",
+            1000.0,
+            4000.0,
+            100_000.0,
+            300.0,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+            1.0,
+            0.0,
+        );
+        let mut v = Vessel::from_spec(0, &spec, StateVectors::default());
+        let com0 = v.com_body();
+        assert!(com0.length() < 1e-6, "满载 COM 应近原点: {com0:?}");
+        let _ = v.consume_fuel_pool(3000.0);
+        let com1 = v.com_body();
+        assert!(com1.y < -0.1, "烧耗后 COM 应偏向干质心(-Y): {com1:?}");
     }
 
     /// 着陆触点使下沉停止。
     #[test]
     fn landing_touchdown_stops_descent() {
+        use crate::touchdown::{compute_surface_forces, TouchdownVertex};
         use orbitx_dynamics::GravBody;
-        use orbitx_math::{Vec3, Matrix3, Quat};
-        use crate::touchdown::{TouchdownVertex, compute_surface_forces};
+        use orbitx_math::{Matrix3, Quat, Vec3};
 
         let spec = StageSpec {
             name: "lander",
             dry_mass: 2000.0,
-            fuel_mass: 0.0,
-            thrust: 0.0,
-            isp: 0.0,
-            engine_dir: Vec3::ZERO,
-            engine_pos: Vec3::ZERO,
+            thrusters: vec![],
             length: 10.0,
             radius: 2.0,
             separation_impulse: 0.0,
-            pmi: Vec3::new(-1.0, -1.0, -1.0),
-            max_gimbal: 0.0,
-            max_gimbal_rate: 0.0,
-            gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-        };
-        let mut asm = Assembly::new(&[spec], StateVectors {
-            pos: Vec3::new(0.0, 0.0, 6_371_000.0 + 5.0), // 5 m 高度
-            vel: Vec3::new(0.0, 0.0, -2.0), // 2 m/s 下沉
-            omega: Vec3::ZERO,
-            r: Matrix3::IDENTITY,
-            q: Quat::IDENTITY,
-        });
+            ..Default::default()
+        }
+        .with_fuel(0.0);
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, 6_371_000.0 + 5.0), // 5 m 高度
+                vel: Vec3::new(0.0, 0.0, -2.0),              // 2 m/s 下沉
+                omega: Vec3::ZERO,
+                r: Matrix3::IDENTITY,
+                q: Quat::IDENTITY,
+            },
+        );
         asm.planet_radius = 6_371_000.0;
+        asm.ground = crate::GroundContact::Sphere {
+            radius_m: 6_371_000.0,
+        };
         // 添加着陆架。
-        asm.vessels[0].touchdown_points = crate::touchdown::make_landing_gear(2.0, -5.0, 5e5, 1e4, 0.5);
+        asm.vessels[0].touchdown_points =
+            crate::touchdown::make_landing_gear(2.0, -5.0, 5e5, 1e4, 0.5);
 
-        let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: 6_371_000.0, jcoeff: vec![], rotation: None, pines: None };
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
         let dt = 0.01;
 
-        // 运行 500 步（5 秒）——着陆后应稳定。
+        // 运行 500 步（5 秒）——着陆后应稳定（触点力在 step 内）。
         for _ in 0..500 {
-            asm.step(dt, &[earth.clone()]);
-            // 计算接触力并施加。
-            let contact = compute_surface_forces(
-                &asm.vessels[0].touchdown_points,
-                &asm.vessels[0].state,
-                6_371_000.0,
-                dt,
-                asm.total_mass(),
-            );
-            if contact.in_contact {
-                let m = asm.total_mass();
-                for v in &mut asm.vessels {
-                    if !v.detached {
-                        v.state.vel += contact.force * (dt / m);
-                    }
-                }
-            }
+            asm.step(dt, StepEnv::primary0(&[earth.clone()]));
         }
         // 最终下沉速度应很小（< 0.5 m/s）。
         let vz = asm.vessels[0].state.vel.z;
         assert!(vz > -0.5, "着陆后下沉速度应很小: vz = {vz:.3}");
+    }
+
+    /// 空 touchdown_points 时步进合成默认底环，接触应有力。
+    #[test]
+    fn empty_touchdown_synthesizes_contact_force() {
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{cross, Matrix3, Quat, Vec3};
+
+        let spec = StageSpec {
+            name: "bare",
+            dry_mass: 2000.0,
+            thrusters: vec![],
+            length: 10.0,
+            radius: 2.0,
+            separation_impulse: 0.0,
+            ..Default::default()
+        }
+        .with_fuel(0.0);
+        let r = 6_371_000.0;
+        // 体 +Y 对齐径向 +Z：质心高出球面 4 m → 底环 y=−5 穿地约 1 m。
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let bx = cross(up, Vec3::new(0.0, 1.0, 0.0)).unit();
+        let bz = cross(bx, up).unit();
+        let att = Matrix3::new(bx.x, up.x, bz.x, bx.y, up.y, bz.y, bx.z, up.z, bz.z);
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, r + 4.0),
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: att,
+                q: Quat::from_matrix(att),
+            },
+        );
+        asm.planet_radius = r;
+        asm.ground = crate::GroundContact::Sphere { radius_m: r };
+        assert!(asm.vessels[0].touchdown_points.is_empty());
+
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: r,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
+        asm.step(0.01, StepEnv::primary0(&[earth]));
+        let c = &asm.last_surface_contact;
+        assert!(c.in_contact, "synthetic tips should contact");
+        assert!(
+            c.max_normal_force > 0.0,
+            "expected non-zero normal force, got {}",
+            c.max_normal_force
+        );
+        assert!(c.max_penetration < 0.0, "expected penetration");
+    }
+
+    #[test]
+    fn bottom_clearance_uses_vessel_bottom_not_cg() {
+        // 单级长 20 m，竖立于北极（径向 +Y，体 +Y 与径向一致）。
+        let stage = StageSpec {
+            name: "core",
+            dry_mass: 1_000.0,
+            length: 20.0,
+            radius: 1.5,
+            ..Default::default()
+        };
+        let r = 6_371_000.0;
+        // 质心高出球面 10 m → 底部恰贴地：间隙 0（质心口径会误报 10 m）。
+        let mut asm = Assembly::new(
+            &[stage],
+            StateVectors {
+                pos: Vec3::new(0.0, r + 10.0, 0.0),
+                ..Default::default()
+            },
+        );
+        asm.ground = crate::GroundContact::Sphere { radius_m: r };
+        let c = asm.bottom_clearance().unwrap();
+        assert!(c.abs() < 1e-6, "bottom clearance {c}");
+        assert!((asm.vessel_bottom_clearance(0).unwrap() - c).abs() < 1e-12);
+        // 整体下沉 5 m → 间隙 −5
+        for v in &mut asm.vessels {
+            v.state.pos.y -= 5.0;
+        }
+        asm.state.pos.y -= 5.0;
+        let c = asm.bottom_clearance().unwrap();
+        assert!((c + 5.0).abs() < 1e-6, "sunk clearance {c}");
+        // Off → None
+        asm.ground = crate::GroundContact::Off;
+        assert!(asm.bottom_clearance().is_none());
     }
 }

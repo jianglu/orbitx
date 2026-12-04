@@ -15,6 +15,14 @@ pub struct BodyConfig {
     /// 平均半径 [m]。
     pub size: f64,
 
+    /// 参与力学。`false`：仍更新位置供画面使用，但不进 `GravBody`、不提供大气。
+    #[serde(default = "default_dynamics")]
+    pub dynamics: bool,
+
+    /// 无历表时的位置 [m]。有父体则相对父体，否则绝对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_pos: Option<[f64; 3]>,
+
     /// 历表配置。
     #[serde(default)]
     pub ephemeris: Option<EphemerisConfig>,
@@ -31,6 +39,10 @@ pub struct BodyConfig {
     #[serde(default)]
     pub atmosphere: Option<AtmosphereConfig>,
 
+    /// 天体热环境配置（反照率 / 出射红外 / 气动加热常数 / 大气太阳衰减 / 1 AU 恒星辐照）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<BodyThermalConfig>,
+
     /// 渲染颜色 [r, g, b, a]。
     #[serde(default)]
     pub color: [f32; 4],
@@ -42,6 +54,10 @@ pub struct BodyConfig {
 
 fn default_min_render_radius() -> f32 {
     0.2
+}
+
+fn default_dynamics() -> bool {
+    true
 }
 
 /// 历表配置。
@@ -103,6 +119,9 @@ fn default_interval() -> f64 {
 /// 对应 Orbiter Planet.cfg 中的 Rotation and precession parameters。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RotationConfig {
+    /// `true` 才推进转角。缺省为冻结在初值。
+    #[serde(default)]
+    pub enabled: bool,
     /// 恒星自转周期 [s]。
     pub sid_rot_period: f64,
     /// 自转偏移 [rad]（t=0 时的初始旋转角）。
@@ -142,14 +161,30 @@ pub enum GravityConfig {
     },
 }
 
+/// 大气模型种类。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AtmosphereModel {
+    /// 美国标准大气 1976。
+    Us76,
+    /// 指数等温大气（用 density0 / scale_height / pressure0）。
+    #[default]
+    Exponential,
+    /// 无大气。
+    None,
+}
+
 /// 大气配置。
 ///
 /// 对应 Orbiter Planet.cfg 中的 Atmospheric Parameters。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AtmosphereConfig {
-    /// 海平面密度 [kg/m³]。
+    /// 大气模型：`us76` | `exponential` | `none`。缺省 `exponential`（兼容旧 TOML）。
+    #[serde(default)]
+    pub model: AtmosphereModel,
+    /// 海平面密度 [kg/m³]（exponential 用）。
     pub density0: f64,
-    /// 标高 [m]。
+    /// 标高 [m]（exponential 用）。
     pub scale_height: f64,
     /// 海平面气压 [Pa]。
     pub pressure0: f64,
@@ -164,6 +199,26 @@ pub struct AtmosphereConfig {
 
 fn default_alt_limit() -> f64 {
     200e3
+}
+
+/// 天体热环境参数（`[bodies.thermal]` 可选段；全字段默认 0，未配置不生效）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyThermalConfig {
+    /// Bond 反照率（0..1，如地球 0.30；恒星留 0）。
+    #[serde(default)]
+    pub albedo: f64,
+    /// 出射长波红外通量 [W/m²]（如地球 237.0；恒星留 0）。
+    #[serde(default)]
+    pub ir_flux_w_m2: f64,
+    /// Sutton–Graves 对流气动加热常数 [kg^0.5/m]（如地球 1.7415e-4；无大气留 0）。
+    #[serde(default)]
+    pub sutton_graves_k: f64,
+    /// 太阳辐射大气衰减系数 [1/Pa]（`exp(-k·p)`，如地球 3.63e-6；无大气留 0）。
+    #[serde(default)]
+    pub solar_atm_atten_per_pa: f64,
+    /// 恒星 1 AU 处太阳辐照度 [W/m²]（如 Sun 1361.0；行星留 0）。
+    #[serde(default)]
+    pub irradiance_1au_w_m2: f64,
 }
 
 impl BodyConfig {
@@ -195,8 +250,14 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: Some(BodyThermalConfig {
+                irradiance_1au_w_m2: 1361.0,
+                ..Default::default()
+            }),
             color: [1.0, 0.95, 0.4, 1.0],
             min_render_radius: 1.2,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -216,8 +277,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.9, 0.8, 0.7, 1.0],
             min_render_radius: 0.2,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -237,8 +301,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.9, 0.6, 1.0],
             min_render_radius: 0.25,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -258,6 +325,7 @@ impl BodyConfig {
                 interval: 79.0,
             }),
             rotation: Some(RotationConfig {
+            enabled: true,
                 sid_rot_period: 86164.10132,
                 sid_rot_offset: 4.88948754,
                 obliquity: 0.4090928023,
@@ -272,6 +340,7 @@ impl BodyConfig {
                 cutoff: 10,
             }),
             atmosphere: Some(AtmosphereConfig {
+                model: AtmosphereModel::Us76,
                 density0: 1.293,
                 scale_height: 8500.0,
                 pressure0: 101.4e3,
@@ -279,8 +348,17 @@ impl BodyConfig {
                 gamma: 1.4,
                 alt_limit: 200e3,
             }),
+            thermal: Some(BodyThermalConfig {
+                albedo: 0.30,
+                ir_flux_w_m2: 237.0,
+                sutton_graves_k: 1.7415e-4,
+                solar_atm_atten_per_pa: 3.63e-6,
+                irradiance_1au_w_m2: 0.0,
+            }),
             color: [0.3, 0.6, 1.0, 1.0],
             min_render_radius: 0.27,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -298,6 +376,7 @@ impl BodyConfig {
                 interval: 10.0,
             }),
             rotation: Some(RotationConfig {
+            enabled: true,
                 sid_rot_period: 88642.66435,
                 sid_rot_offset: 5.469523488,
                 obliquity: 0.4397415938,
@@ -312,8 +391,11 @@ impl BodyConfig {
                 cutoff: 10,
             }),
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.4, 0.2, 1.0],
             min_render_radius: 0.22,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -331,6 +413,7 @@ impl BodyConfig {
                 interval: 671.0,
             }),
             rotation: Some(RotationConfig {
+            enabled: true,
                 sid_rot_period: 13500.3,
                 sid_rot_offset: 2.547801285,
                 obliquity: 0.05443758224,
@@ -344,8 +427,11 @@ impl BodyConfig {
                 values: vec![0.01475], // J2 only
             }),
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.85, 0.6, 1.0],
             min_render_radius: 0.6,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -365,8 +451,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [1.0, 0.95, 0.7, 1.0],
             min_render_radius: 0.55,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -386,8 +475,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.5, 0.9, 1.0, 1.0],
             min_render_radius: 0.4,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -407,8 +499,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.3, 0.5, 1.0, 1.0],
             min_render_radius: 0.4,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -425,6 +520,7 @@ impl BodyConfig {
                 prec: 1e-5,
             }),
             rotation: Some(RotationConfig {
+            enabled: true,
                 sid_rot_period: 2360588.15,
                 sid_rot_offset: 4.769465382,
                 obliquity: 0.02692416821,
@@ -439,8 +535,11 @@ impl BodyConfig {
                 cutoff: 10,
             }),
             atmosphere: None,
+            thermal: None,
             color: [0.7, 0.7, 0.7, 1.0],
             min_render_radius: 0.08,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -457,8 +556,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.9, 0.8, 0.3, 1.0],
             min_render_radius: 0.06,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -475,8 +577,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.8, 0.7, 0.5, 1.0],
             min_render_radius: 0.05,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -493,8 +598,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.6, 0.6, 0.6, 1.0],
             min_render_radius: 0.07,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 
@@ -511,8 +619,11 @@ impl BodyConfig {
             rotation: None,
             gravity: None,
             atmosphere: None,
+            thermal: None,
             color: [0.4, 0.4, 0.4, 1.0],
             min_render_radius: 0.06,
+            dynamics: true,
+            fixed_pos: None,
         }
     }
 }

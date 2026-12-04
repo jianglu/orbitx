@@ -4,45 +4,245 @@
 name = "Falcon 9"
 class = "Falcon9"
 
-# 第一级：9 × Merlin 1D 海平面
+# 第一级：9 × Merlin 1D（中心 + 八角环近似）
 [[stages]]
 name = "F9-S1"
 dry_mass = 25600.0        # [kg]
-fuel_mass = 411000.0      # [kg]
-thrust = 7607000.0        # [N]
-isp = 282.0               # [s] 海平面
+dry_center = [0.0, -1.88273, 0.0]
+dry_inertia = [4.73444E+06, 43808, 4.73444E+06]
 length = 47.0             # [m]
 radius = 1.85             # [m]
 separation_impulse = 3.0  # [m/s]
-engine_dir = [0.0, 1.0, 0.0]
-engine_pos = [0.0, -23.5, 0.0]
-max_gimbal = 0.122        # [rad] TVC ±7°（Merlin 1D）
+cd_mach = [
+  [0.0, 0.30],
+  [0.6, 0.32],
+  [0.9, 0.55],
+  [1.1, 0.95],
+  [1.5, 0.70],
+  [2.5, 0.45],
+  [5.0, 0.35],
+]
+
+
+[[stages.tanks]]
+id = 0
+max_mass = 411000
+mass = 411000
+pos = [0.0, 0.11727, 0.0]
+inertia = [3.74242E+07, 703324, 3.74242E+07]
+efficiency = 1.0
+
+[[stages.thrusters]]
+pos = [0.0, -23.5, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0         # [N] 真空
+isp = 311.0               # [s]
+thrust_sl = 845000.0      # [N] 海平面
+isp_sl = 282.0            # [s]
+max_gimbal = 0.122        # [rad] TVC ±7°
 max_gimbal_rate = 0.35    # [rad/s] ~20°/s
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [1.2, -23.5, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [0.848528, -23.5, 0.848528]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [0.0, -23.5, 1.2]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [-0.848528, -23.5, 0.848528]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [-1.2, -23.5, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [-0.848528, -23.5, -0.848528]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [0.0, -23.5, -1.2]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+[[stages.thrusters]]
+pos = [0.848528, -23.5, -0.848528]
+dir = [0.0, 1.0, 0.0]
+thrust = 914000.0
+isp = 311.0
+thrust_sl = 845000.0
+isp_sl = 282.0
+max_gimbal = 0.122
+max_gimbal_rate = 0.35
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin rate unpublished
+
+# 4× 栅格翼（教学几何：近 S1 顶部，径向均布）
+[[stages.lifting_surfaces]]
+ref = [2.1, 18.0, 0.0]
+normal = [1.0, 0.0, 0.0]
+chord_dir = [0.0, -1.0, 0.0]
+area = 2.5
+aspect_ratio = 1.2
+cl_alpha = 3.5
+cd0 = 0.05
+alpha_stall0 = 0.489
+kind = "grid"
+deploy = 1.0
+deploy_target = 1.0
+deploy_rate = 1.0
+
+[[stages.lifting_surfaces]]
+ref = [0.0, 18.0, 2.1]
+normal = [0.0, 0.0, 1.0]
+chord_dir = [0.0, -1.0, 0.0]
+area = 2.5
+aspect_ratio = 1.2
+cl_alpha = 3.5
+cd0 = 0.05
+alpha_stall0 = 0.489
+kind = "grid"
+deploy = 1.0
+deploy_target = 1.0
+deploy_rate = 1.0
+
+[[stages.lifting_surfaces]]
+ref = [-2.1, 18.0, 0.0]
+normal = [-1.0, 0.0, 0.0]
+chord_dir = [0.0, -1.0, 0.0]
+area = 2.5
+aspect_ratio = 1.2
+cl_alpha = 3.5
+cd0 = 0.05
+alpha_stall0 = 0.489
+kind = "grid"
+deploy = 1.0
+deploy_target = 1.0
+deploy_rate = 1.0
+
+[[stages.lifting_surfaces]]
+ref = [0.0, 18.0, -2.1]
+normal = [0.0, 0.0, -1.0]
+chord_dir = [0.0, -1.0, 0.0]
+area = 2.5
+aspect_ratio = 1.2
+cl_alpha = 3.5
+cd0 = 0.05
+alpha_stall0 = 0.489
+kind = "grid"
+deploy = 1.0
+deploy_target = 1.0
+deploy_rate = 1.0
 
 # 第二级：1 × Merlin Vacuum
 [[stages]]
 name = "F9-S2"
 dry_mass = 4000.0         # [kg]
-fuel_mass = 107500.0      # [kg]
-thrust = 934000.0         # [N]
-isp = 348.0               # [s] 真空
+dry_center = [0.0, -1.92825, 0.0]
+dry_inertia = [68755.8, 6845, 68755.8]
 length = 14.0             # [m]
 radius = 1.85             # [m]
 separation_impulse = 2.0  # [m/s]
-engine_dir = [0.0, 1.0, 0.0]
-engine_pos = [0.0, -7.0, 0.0]
-max_gimbal = 0.087        # [rad] TVC ±5°（MVac）
+cd_mach = [
+  [0.0, 0.30],
+  [0.6, 0.32],
+  [0.9, 0.55],
+  [1.1, 0.95],
+  [1.5, 0.70],
+  [2.5, 0.45],
+  [5.0, 0.35],
+]
+
+
+[[stages.tanks]]
+id = 0
+max_mass = 107500
+mass = 107500
+pos = [0.0, 0.0717489, 0.0]
+inertia = [952338, 183959, 952338]
+efficiency = 1.0
+
+[[stages.thrusters]]
+pos = [0.0, -7.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 934000.0         # [N] 真空
+isp = 348.0               # [s]
+thrust_sl = 900000.0      # [N] 海平面近似
+isp_sl = 330.0            # [s]
+max_gimbal = 0.087        # [rad] TVC ±5°
 max_gimbal_rate = 0.17    # [rad/s] ~10°/s
+throttle_rate = 0.8      # [1/s] CECE proxy; Merlin Vac rate unpublished
 
 # 有效载荷
 [[stages]]
 name = "Payload"
 dry_mass = 22800.0        # [kg]
-fuel_mass = 0.0
-thrust = 0.0
-isp = 0.0
+dry_center = [0.0, 0, 0.0]
+dry_inertia = [67008.3, 39016.5, 67008.3]
 length = 5.0              # [m]
 radius = 1.85             # [m]
 separation_impulse = 1.0  # [m/s]
-engine_dir = [0.0, 0.0, 0.0]
-engine_pos = [0.0, 0.0, 0.0]
+thrusters = []
+
+[[stages.tanks]]
+id = 0
+max_mass = 0
+mass = 0
+pos = [0.0, 0, 0.0]
+inertia = [0, 0, 0]
+efficiency = 1.0
+

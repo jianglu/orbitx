@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use orbitx_dynamics::GravBody;
 use orbitx_math::{StateVectors, Vec3};
-use orbitx_vessel::{Assembly, DragElement, ExponentialAtmosphere, StageSpec};
+use orbitx_vessel::{Assembly, StepEnv, DragElement, ExponentialAtmosphere, StageSpec};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -21,12 +21,14 @@ fn leak_str(s: &str) -> &'static str { Box::leak(s.to_string().into_boxed_str())
 
 fn capsule_spec() -> StageSpec {
     StageSpec {
-        name: leak_str("Capsule"), dry_mass: 5000.0, fuel_mass: 1000.0,
-        thrust: 0.0, isp: 0.0, engine_dir: Vec3::new(0.0, 1.0, 0.0),
-        engine_pos: Vec3::ZERO, length: 3.0, radius: 1.5,
-        separation_impulse: 0.0, pmi: orbitx_vessel::stage::PMI_UNDEF,
-        max_gimbal: 0.0, max_gimbal_rate: 0.0, gimbal_axis: Vec3::new(1.0, 0.0, 0.0),
-    }
+        name: leak_str("Capsule"),
+        dry_mass: 5000.0,
+        thrusters: vec![],
+        length: 3.0,
+        radius: 1.5,
+        separation_impulse: 0.0,
+        ..Default::default()
+    }.with_fuel(1000.0)
 }
 
 /// 初始状态：80 km 高度，7500 m/s 水平速度，-50 m/s 垂直速度。
@@ -42,7 +44,7 @@ fn make_aero_assembly() -> Assembly {
     let spec = capsule_spec();
     let mut asm = Assembly::new(&[spec], initial_state());
     let v = &mut asm.vessels[0];
-    v.dragels.push(DragElement { ref_pos: Vec3::ZERO, cd: 1.5, area: 10.0 });
+    v.dragels.push(DragElement::constant(Vec3::ZERO, 1.5, 10.0));
     v.cross_section = Vec3::new(1.0, 10.0, 1.0);
     v.rdrag = Vec3::new(1.0, 0.1, 1.0);
     asm.atmosphere = Some(Box::new(ExponentialAtmosphere::earth()));
@@ -90,12 +92,12 @@ impl App {
         let earth = GravBody { pos: Vec3::ZERO, mass: 5.972e24, size: EARTH_R, jcoeff: vec![], rotation: None, pines: None };
         let grav = vec![earth];
         if !self.aero_done {
-            self.aero_asm.step(DT, &grav);
+            self.aero_asm.step(DT, StepEnv::primary0(&grav));
             let alt = self.aero_asm.vessels[self.aero_asm.active].state.pos.length() - EARTH_R;
             if alt < 0.0 || alt > 200_000.0 { self.aero_done = true; }
         }
         if !self.vacuum_done {
-            self.vacuum_asm.step(DT, &grav);
+            self.vacuum_asm.step(DT, StepEnv::primary0(&grav));
             let alt = self.vacuum_asm.vessels[self.vacuum_asm.active].state.pos.length() - EARTH_R;
             if alt < 0.0 || alt > 200_000.0 { self.vacuum_done = true; }
         }

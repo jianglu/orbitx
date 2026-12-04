@@ -1,1148 +1,646 @@
-//! orbitx-cli：终端多级火箭发射模拟器（ratatui TUI）。
+//! orbitx-cli：spawn `orbitx-runtime` + 本机 Zenoh TUI（不持有/步进 Assembly）。
 //!
 //! 用法：
-//!   cargo run -p orbitx-cli                # 默认 Falcon 9
-//!   cargo run -p orbitx-cli -- falcon9     # 内置 Falcon 9
-//!   cargo run -p orbitx-cli -- saturnv     # 内置 Saturn V
-//!   cargo run -p orbitx-cli -- lm5         # 内置 长征五号
-//!   cargo run -p orbitx-cli -- lm2f        # 内置 长征二号F
-//!   cargo run -p orbitx-cli -- lm7         # 内置 长征七号
-//!   cargo run -p orbitx-cli -- lm9         # 内置 长征九号
-//!   cargo run -p orbitx-cli -- /path/to/rocket.toml  # 自定义文件
-//!   cargo run -p orbitx-cli -- falcon9 --realtime     # 墙钟驱动（默认为固定步长可复现）
-//!
-//! 可复现性：默认使用固定步长（0.05s × time_scale），相同参数下每次运行
-//! 物理轨迹完全一致。加 --realtime 切换为墙钟实时驱动（每帧 dt 来自实际
-//! 时间差，适合直观体验但不保证可复现）。
-//!
-//! 操作：
-//!   W（按住）   推力开关
-//!   S          分离当前级
-//!   ↑/↓        油门增/减
-//!   ←/→        俯仰角增/减
-//!   G          切换自动重力转向
-//!   Space      暂停/继续
-//!   +/-        时间加速/减速
-//!   R          重置
-//!   Q/Esc      退出
+//!   cargo run -p orbitx-cli -- --rocket falcon9
+//!   cargo run -p orbitx-cli -- --rocket falcon9 --smoke 5
+//!   cargo run -p orbitx-cli -- --rocket falcon9 --workflow path/to/wf_target.toml
+//!   cargo run -p orbitx-cli -- --rocket "$HOME/Library/Application Support/WLCY/SimRocket/spacecraft/sc_<class>/sim.toml"
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use clap::{Parser, ValueEnum};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use orbitx_config::{BodyConfig, RocketConfig, ScenarioConfig};
-use orbitx_dynamics::{Elements, GravBody};
-use orbitx_math::{cross, dot, mul, Matrix3, Quat, StateVectors, Vec3};
-use orbitx_vessel::{Assembly, StageSpec};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Row, Table};
+use orbitx_cli::auto_sep::should_auto_separate;
+use orbitx_cli::focus::SliceFocus;
+use orbitx_cli::spawn::{find_runtime_exe, RuntimeChild};
+use orbitx_cli::ui;
+use orbitx_cli::zenoh_client::ZenohClient;
+use orbitx_protocol::{decode_slice, Slice};
 use ratatui::DefaultTerminal;
 
-/// 地球物理参数（来自 BodyConfig::earth()，与 Orbiter Earth.cfg 一致）。
-fn earth_body_config() -> BodyConfig {
-    BodyConfig::earth()
+#[derive(Debug, Clone, Parser)]
+#[command(name = "orbitx-cli", about = "Orbitx Zenoh TUI client (spawns orbitx-runtime)")]
+struct CliArgs {
+    /// 火箭类：内置别名或 sim.toml / rocket.toml 路径（`~/` 会展开）。
+    #[arg(long, default_value = "falcon9")]
+    rocket: String,
+
+    /// 环境：别名 `earth` 或 scenario_xxx.toml 路径。
+    #[arg(long, default_value = "earth")]
+    scenario: String,
+
+    /// 控制模式 a/b（与 `--workflow` 互斥；二者皆省略时默认 target）。
+    #[arg(long, value_enum)]
+    control: Option<ControlArg>,
+
+    /// 工作流 TOML 路径（线性 phases/steps 或图 IR；与 `--control` 互斥，透传 runtime）。
+    #[arg(long, value_name = "PATH")]
+    workflow: Option<PathBuf>,
+
+    /// 本机 Zenoh 会话 id（默认 local）。
+    #[arg(long = "zenoh-endpoint", default_value = "local")]
+    zenoh_endpoint: String,
+
+    /// 固定物理步长 [ms]（传给 runtime）。
+    #[arg(long, default_value_t = 20)]
+    sim_dt: u64,
+
+    /// 历表数据根目录。
+    #[arg(long)]
+    ephemeris_data: Option<PathBuf>,
+
+    /// 日志目录（传给 runtime）。
+    #[arg(long, default_value = "./logs")]
+    log_dir: PathBuf,
+
+    /// 是否启用黑匣子（透传 runtime `--recorder-enabled`；兼容 flag 与显式值）。
+    #[arg(
+        long = "recorder-enabled",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    recorder_enabled: bool,
+
+    /// 黑匣子目录（传给 runtime；仅 `--recorder-enabled` 时附加）。
+    #[arg(long, default_value = "./flight_records")]
+    recorder_dir: PathBuf,
+
+    /// 共用地表包根目录（透传 runtime；省略且 scenario=earth 时尝试默认 low 包）。
+    #[arg(long = "surface-package", value_name = "DIR")]
+    surface_package: Option<PathBuf>,
+
+    /// 地表工作集最大四叉树 level（透传 runtime；有包时才附加）。
+    #[arg(long = "surface-working-max-level")]
+    surface_working_max_level: Option<u32>,
+
+    /// 发射场 `lp_xxx.toml`（透传 runtime；缺省默认单源 sim-rocket/launchpads/lp_default.toml）。
+    #[arg(long = "launchpad", value_name = "PATH")]
+    launchpad: Option<PathBuf>,
+
+    /// 发射场台位名（透传 runtime；缺省 = lp 第一个台位）。
+    #[arg(long = "pad", value_name = "NAME")]
+    pad: Option<String>,
+
+    /// 覆盖台位朝向（度；透传 runtime）。
+    #[arg(long = "heading-deg", value_name = "DEG")]
+    heading_deg: Option<f64>,
+
+    /// 起始历元覆盖（MJD；透传 runtime `--mjd`）。
+    #[arg(long = "mjd", value_name = "MJD")]
+    mjd: Option<f64>,
+
+    /// 无头跑 N 仿真秒后退出（自动化）。
+    #[arg(long, value_name = "SECS")]
+    smoke: Option<f64>,
 }
 
-const EARTH_R: f64 = 6.37101e6;  // BodyConfig::earth().size
-const EARTH_GM: f64 = orbitx_math::consts::GGRAV * 5.973698968e24;  // Orbiter mass
-const G0: f64 = 9.80665;
-const LAUNCH_POS: Vec3 = Vec3::new(0.0, 0.0, EARTH_R);
-
-/// 固定步长（可复现模式）每帧推进的仿真秒数。
-/// 默认模式下 tick() 用此值乘以 time_scale，与墙钟解耦，保证轨迹可复现。
-const FIXED_DT: f64 = 0.05;
-
-/// 把十进制度格式化为度分秒 + 半球标识，如 `25°30′15″N`。
-/// `pos_hemi`/`neg_hemi` 是正/负值的半球字母（纬度 N/S，经度 E/W）。
-fn fmt_dms(deg: f64, pos_hemi: &str, neg_hemi: &str) -> String {
-    let hemi = if deg < 0.0 { neg_hemi } else { pos_hemi };
-    let mut d = deg.abs();
-    let deg_part = d.trunc();
-    d = (d - deg_part) * 60.0;
-    let min_part = d.trunc();
-    let sec_part = (d - min_part) * 60.0;
-    format!("{}°{}′{:05.2}″{}", deg_part as i32, min_part as i32, sec_part, hemi)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ControlArg {
+    Base,
+    Target,
 }
 
-/// 人类可读的高度：1 km 以上用 km，否则用 m。
-fn fmt_alt(m: f64) -> String {
-    if m.abs() >= 1000.0 {
-        format!("{:.2} km", m / 1000.0)
-    } else {
-        format!("{:.0} m", m)
+fn validate_zenoh_endpoint(endpoint: &str) -> Result<(), String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return Err("--zenoh-endpoint must not be empty".into());
     }
+    if ep.eq_ignore_ascii_case("local") {
+        return Ok(());
+    }
+    let lower = ep.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("tcp/") {
+        return validate_loopback(rest, ep);
+    }
+    if let Some(rest) = lower.strip_prefix("udp/") {
+        return validate_loopback(rest, ep);
+    }
+    // 会话 id（哈希到本机端口）允许。
+    if !lower.contains('/') {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported --zenoh-endpoint `{ep}`: local-SHM only"
+    ))
 }
 
-/// 构造使火箭体 +Y 轴（头部）对齐到世界方向 `up`（径向"上"）的姿态。
-///
-/// 返回 `(Matrix3, Quat)`，使得 `mul(R, (0,1,0)) = up`（火箭垂直竖立）。
-/// 由于 `engine_dir = +Y`（推力朝头部），推力方向也映射到 `up`（径向"上"），
-/// 火箭得以垂直升起。gimbal 轴 X 保持在水平面内。
-///
-/// 这是发射台上的正确初始姿态：用 IDENTITY 会让体 +Y（推力）映射到世界
-/// +Y（水平），火箭被横向加速而非垂直升起。
-fn launch_attitude(up: Vec3) -> (Matrix3, Quat) {
-    // body Y → up。选一个不平行于 up 的参考轴构造正交基。
-    let ref_axis = if up.y.abs() < 0.9 {
-        Vec3::new(0.0, 1.0, 0.0)
-    } else {
-        Vec3::new(1.0, 0.0, 0.0)
-    };
-    // body X = up × ref（水平面内）。
-    let bx = cross(up, ref_axis).unit();
-    // body Z = X × up 补全正交基。
-    let bz = cross(bx, up).unit();
-    let by = up;
-    // 构造 R 使其列为 [bx, by, bz]：mul(R, e_i) = 第 i 列。
-    // Matrix3::new 接收行优先 9 元素，故按列转置填入。
-    let r = Matrix3::new(
-        bx.x, by.x, bz.x, bx.y, by.y, bz.y, bx.z, by.z, bz.z,
-    );
-    let q = Quat::from_matrix(r);
-    (r, q)
-}
-
-fn fmt_time(secs: f64) -> String {
-    let t = secs.max(0.0) as u64;
-    format!("T+{:02}:{:02}:{:02}", t / 3600, (t % 3600) / 60, t % 60)
-}
-
-/// 将 RocketConfig 转换为 StageSpec 列表。
-fn rocket_to_stages(config: &RocketConfig) -> Vec<StageSpec> {
-    config
-        .stages
-        .iter()
-        .map(|s| StageSpec {
-            name: leak_str(s.name.as_str()),
-            dry_mass: s.dry_mass,
-            fuel_mass: s.fuel_mass,
-            thrust: s.thrust,
-            isp: s.isp,
-            engine_dir: Vec3::new(s.engine_dir[0], s.engine_dir[1], s.engine_dir[2]),
-            engine_pos: Vec3::new(s.engine_pos[0], s.engine_pos[1], s.engine_pos[2]),
-            length: s.length,
-            radius: s.radius,
-            separation_impulse: s.separation_impulse,
-            pmi: s.inertia.map(|i| Vec3::new(i[0], i[1], i[2])).unwrap_or(orbitx_vessel::stage::PMI_UNDEF),
-            max_gimbal: s.max_gimbal,
-            max_gimbal_rate: s.max_gimbal_rate,
-            gimbal_axis: Vec3::new(s.gimbal_axis[0], s.gimbal_axis[1], s.gimbal_axis[2]),
-        })
-        .collect()
-}
-
-/// 将 String 泄漏为 &'static str（StageSpec 需要 &'static str）。
-fn leak_str(s: &str) -> &'static str {
-    Box::leak(s.to_string().into_boxed_str())
-}
-
-struct App {
-    asm: Assembly,
-    rocket_name: String,
-    met: f64,
-    pitch_target: f64, // 期望俯仰角 [rad]（制导律输出，由重力转向或手动 ←/→ 设定）
-    throttle: f64,
-    thrusting: bool,
-    launched: bool,
-    auto_gravity_turn: bool,
-    paused: bool,
-    time_scale: f64,
-    /// true = 墙钟驱动（每帧 dt 来自实时时间差，轨迹不可复现）；
-    /// false = 固定步长（可复现，默认）。
-    realtime: bool,
-    exit: bool,
-    last_tick: Instant,
-    initial_stages: Vec<StageSpec>,
-    initial_pos: Vec3,
-    crash_msg: String,
-}
-
-/// TVC 控制器增益（PD 控制：gimbal = Kp·err - Kd·ω）。
-/// Kd > Kp 以提供强阻尼，避免 gimbal 饱和后姿态振荡发散。
-/// 经增益扫描验证：Kp=1.0, Kd=2.0 对 Falcon9 级别火箭在 ~2s 内无超调收敛。
-const TVC_KP: f64 = 1.0;
-const TVC_KD: f64 = 2.0;
-
-impl App {
-    fn new(stages: &[StageSpec], name: &str) -> Self {
-        let half_h: f64 = stages.iter().map(|s| s.length).sum::<f64>() / 2.0;
-        let radial = LAUNCH_POS * (1.0 / LAUNCH_POS.length());
-        let init_pos = LAUNCH_POS + radial * half_h;
-        // 初始姿态：体 +Y（头部）对齐径向（垂直竖立）。
-        // 不用 IDENTITY——否则体 -Y（推力）映射到世界 -Y（水平）而非朝下。
-        let (init_r, init_q) = launch_attitude(radial);
-        let init_state = StateVectors {
-            pos: init_pos,
-            r: init_r,
-            q: init_q,
-            ..Default::default()
-        };
-        let mut asm = Assembly::new(stages, init_state);
-        // 配置气动力：为每个级设置阻力元件和大气模型。
-        // 原 DRAG_COEFF = 0.005 对应 Cd*S ≈ 0.005 m²（极低阻力系数×面积）。
-        for v in &mut asm.vessels {
-            v.dragels.push(orbitx_vessel::DragElement {
-                ref_pos: Vec3::ZERO,
-                cd: 0.3,
-                area: 0.005 / 0.3, // Cd*S = 0.005
-            });
-            v.cross_section = Vec3::new(1.0, 10.0, 1.0);
-            v.rdrag = Vec3::new(1.0, 0.1, 1.0);
-        }
-        asm.atmosphere = Some(Box::new(orbitx_vessel::ExponentialAtmosphere::earth()));
-        asm.planet_radius = EARTH_R;
-        App {
-            asm,
-            rocket_name: name.to_string(),
-            met: 0.0,
-            pitch_target: 0.0,
-            throttle: 0.0,
-            thrusting: false,
-            launched: false,
-            auto_gravity_turn: false,
-            paused: false,
-            time_scale: 1.0,
-            realtime: false,
-            exit: false,
-            last_tick: Instant::now(),
-            initial_stages: stages.to_vec(),
-            initial_pos: init_pos,
-            crash_msg: String::new(),
-        }
-    }
-
-    fn altitude(&self) -> f64 {
-        let (pos, _) = self.asm.render_state();
-        pos.length() - EARTH_R
-    }
-
-    fn velocity(&self) -> Vec3 {
-        self.asm.vessels[self.asm.active].state.vel
-    }
-
-    /// 火箭当前真实俯仰角 [rad]：体 +Y 轴（轴向）在世界系中偏离径向的角度。
-    ///
-    /// 0 = 垂直（轴向沿径向），π/2 = 水平。由姿态四元数 `state.q` 反算，
-    /// 反映刚体动力学的真实姿态。
-    fn pitch(&self) -> f64 {
-        let state = self.asm.vessels[self.asm.active].state;
-        let r = state.pos;
-        let r_mag = r.length();
-        if r_mag < 1e-3 {
-            return 0.0;
-        }
-        let radial = r * (1.0 / r_mag);
-        // 体 +Y 轴在世界系的方向 = mul(state.r, +Y_body)。
-        let body_axis_world = mul(state.r, Vec3::new(0.0, 1.0, 0.0));
-        // 俯仰角 = arccos(body_axis · radial)。火箭垂直时两向量平行 → 0。
-        let c = dot(body_axis_world, radial).clamp(-1.0, 1.0);
-        c.acos()
-    }
-
-    /// 体坐标系角速度的俯仰分量 [rad/s]（绕 gimbal 轴 X 的转速）。
-    fn pitch_rate(&self) -> f64 {
-        self.asm.vessels[self.asm.active].state.omega.x
-    }
-
-    /// 当前活动级推进器的平均 gimbal 角 [rad]（用于遥测显示）。
-    fn gimbal_angle(&self) -> f64 {
-        let active = &self.asm.vessels[self.asm.active];
-        let gimbals: Vec<f64> = active.thrusters.iter().map(|t| t.gimbal).collect();
-        if gimbals.is_empty() {
-            0.0
-        } else {
-            gimbals.iter().sum::<f64>() / gimbals.len() as f64
-        }
-    }
-
-    /// TVC 闭环控制：根据俯仰误差生成 gimbal 指令并施加到活动级推进器。
-    ///
-    /// PD 控制：`gimbal_cmd = Kp·(pitch_target − pitch) − Kd·ω_pitch`。
-    /// 正误差（需增大俯仰）→ 正 gimbal → 推力偏转产生正力矩 → 姿态前倾。
-    /// Kd 项（角速度反馈）提供阻尼，防止 gimbal 饱和后姿态振荡发散。
-    /// gimbal 角经推进器作动器速率限制（`slew_gimbal`）平滑过渡。
-    fn update_tvc(&mut self, dt: f64) {
-        let pitch = self.pitch();
-        let omega_pitch = self.pitch_rate();
-        let err = self.pitch_target - pitch;
-        let cmd = TVC_KP * err - TVC_KD * omega_pitch;
-        for v in &mut self.asm.vessels {
-            if !v.detached {
-                for t in &mut v.thrusters {
-                    t.slew_gimbal(cmd, dt);
-                }
-            }
-        }
-    }
-
-    fn tick(&mut self) {
-        if self.paused {
-            return;
-        }
-        // 步长来源：固定模式用 FIXED_DT（可复现），实时模式用墙钟差。
-        let now = Instant::now();
-        let dt = if self.realtime {
-            let dt_real = now.duration_since(self.last_tick).as_secs_f64().min(0.1);
-            dt_real * self.time_scale
-        } else {
-            FIXED_DT * self.time_scale
-        };
-        self.last_tick = now;
-
-        // 发射台支撑力：仅在火箭未起飞时（launched=false）生效。
-        // 一旦起飞（有推力且高度>1m），支撑力永久消失，后续触地即坠毁。
-        let on_pad = !self.launched;
-
-        // 重力转向更新目标俯仰角。
-        if self.auto_gravity_turn {
-            let h = self.altitude();
-            if h > 10_000.0 {
-                let target = ((h - 10_000.0) / 70_000.0).min(1.0) * std::f64::consts::FRAC_PI_2;
-                self.pitch_target = target;
-            }
-        }
-
-        // TVC 闭环控制：根据俯仰误差生成 gimbal 指令，驱动推进器偏转。
-        // 力矩由 Assembly::step 内的 Euler 方程积分，姿态由 state.q 真实演化。
-        self.update_tvc(dt);
-
-        // 起飞检测：有推力且径向速度为正（远离地面）时标记为已起飞。
-        if self.thrusting {
-            let pos = self.asm.vessels[self.asm.active].state.pos;
-            let vel = self.asm.vessels[self.asm.active].state.vel;
-            let r_mag = pos.length();
-            if r_mag > 1e-3 {
-                let v_radial = dot(vel, pos * (1.0 / r_mag));
-                if v_radial > 0.5 {
-                    self.launched = true;
-                }
-            }
-        }
-
-        // 设置油门。
-        let thr = if self.thrusting { self.throttle } else { 0.0 };
-        self.asm.set_throttle(thr);
-
-        // 积分。
-        // 使用 BodyConfig::earth() 的质量（Orbiter 值 5.973698968e24）。
-        // 启用 J2 摄动（1.0826e-3），使轨道力学更真实。
-        let earth_cfg = earth_body_config();
-        let earth = GravBody {
-            pos: Vec3::ZERO,
-            mass: earth_cfg.mass,
-            size: earth_cfg.size,
-            jcoeff: vec![1.0826e-3],  // Earth J2
-            rotation: None,  // TODO: use RotationState when integrated
-            pines: None,
-        };
-        let grav = vec![earth];
-        self.asm.step(dt, &grav);
-
-        // 气动力现在由 Assembly 内置计算（vessel crate 的 aero 模块），
-        // 不再需要外部阻力代码。
-
-        // 发射台支撑力：火箭未起飞时生效。
-        // 1. 径向法向约束：抵消朝下的径向速度分量。
-        // 2. 姿态约束：抑制角速度并把姿态锁定在垂直（避免 TVC 力矩在地面
-        //    使火箭倾倒——发射台塔架的物理约束）。
-        if on_pad {
-            let pos = self.asm.vessels[self.asm.active].state.pos;
-            let vel = self.asm.vessels[self.asm.active].state.vel;
-            let r_mag = pos.length();
-            if r_mag > 1e-3 {
-                let radial_unit = pos * (1.0 / r_mag);
-                let v_radial = dot(vel, radial_unit);
-                // 如果朝地面运动（v_radial < 0），移除径向速度分量。
-                if v_radial < 0.0 {
-                    let correction = radial_unit * (-v_radial);
-                    for v in &mut self.asm.vessels {
-                        if !v.detached {
-                            v.state.vel += correction;
-                        }
-                    }
-                }
-                // 姿态约束：清零角速度，锁定姿态为垂直（体 +Y 对齐径向）。
-                // 模拟发射塔对火箭的夹持。不能用 IDENTITY——否则推力方向错误。
-                let (lock_r, lock_q) = launch_attitude(radial_unit);
-                for v in &mut self.asm.vessels {
-                    if !v.detached {
-                        v.state.omega = Vec3::ZERO;
-                        v.state.q = lock_q;
-                        v.state.r = lock_r;
-                    }
-                }
-                // 确保不低于初始高度。
-                let floor = self.initial_pos.length();
-                if r_mag < floor {
-                    let fix = radial_unit * ((floor - r_mag) / r_mag);
-                    for v in &mut self.asm.vessels {
-                        if !v.detached {
-                            v.state.pos += v.state.pos * fix;
-                        }
-                    }
-                }
-            }
-        }
-
-        self.met += dt;
-
-        // 自动分离。
-        if self.asm.stage_count() > 1 {
-            let active = &self.asm.vessels[self.asm.active];
-            if active.fuel_mass < 1.0 && active.thrusters.iter().any(|t| t.max_thrust > 0.0) {
-                self.asm.separate_stage();
-            }
-        }
-
-        // 碰撞：起飞后触地即坠毁。
-        if self.launched && self.altitude() < 0.0 && self.crash_msg.is_empty() {
-            self.crash_msg = format!(
-                "{} 撞击地面，速度 {:.0} m/s",
-                self.asm.active_name(),
-                self.velocity().length()
-            );
-            self.paused = true;
-        }
-    }
-
-    fn reset(&mut self) {
-        let radial = self.initial_pos * (1.0 / self.initial_pos.length().max(1e-3));
-        let (init_r, init_q) = launch_attitude(radial);
-        let init_state = StateVectors {
-            pos: self.initial_pos,
-            r: init_r,
-            q: init_q,
-            ..Default::default()
-        };
-        self.asm = Assembly::new(&self.initial_stages, init_state);
-        self.met = 0.0;
-        self.pitch_target = 0.0;
-        self.throttle = 0.0;
-        self.thrusting = false;
-        self.launched = false;
-        self.paused = false;
-        self.crash_msg.clear();
-    }
-
-    fn handle_key(&mut self, key: KeyCode, modifiers: KeyModifiers) {
-        // 坠毁状态：只接受 R（重置）和 Q（退出）。
-        if !self.crash_msg.is_empty() {
-            match key {
-                KeyCode::Char('r') => self.reset(),
-                KeyCode::Char('q') | KeyCode::Esc => self.exit = true,
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
-                _ => {}
-            }
-            return;
-        }
-        match key {
-            KeyCode::Char('q') | KeyCode::Esc => self.exit = true,
-            KeyCode::Char('w') => self.thrusting = !self.thrusting,
-            KeyCode::Char('s') => {
-                if self.asm.stage_count() > 1 {
-                    self.asm.separate_stage();
-                }
-            }
-            KeyCode::Up => self.throttle = (self.throttle + 0.1).min(1.0),
-            KeyCode::Down => self.throttle = (self.throttle - 0.1).max(0.0),
-            KeyCode::Left => self.pitch_target = (self.pitch_target - 0.1).max(0.0),
-            KeyCode::Right => {
-                self.pitch_target = (self.pitch_target + 0.1).min(std::f64::consts::FRAC_PI_2)
-            }
-            KeyCode::Char('g') => self.auto_gravity_turn = !self.auto_gravity_turn,
-            KeyCode::Char(' ') => self.paused = !self.paused,
-            KeyCode::Char('+') | KeyCode::Char('=') => self.time_scale *= 2.0,
-            KeyCode::Char('-') => self.time_scale /= 2.0,
-            KeyCode::Char('r') => self.reset(),
-            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => self.exit = true,
-            _ => {}
-        }
-    }
-
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
-        self.last_tick = Instant::now();
-        while !self.exit {
-            terminal.draw(|frame| self.draw(frame))?;
-
-            // 非阻塞事件轮询。
-            let timeout = Duration::from_millis(50);
-            if event::poll(timeout)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        self.handle_key(key.code, key.modifiers);
-                    }
-                }
-            }
-
-            self.tick();
-        }
+fn validate_loopback(host_port: &str, original: &str) -> Result<(), String> {
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port)
+        .trim_matches(|c| c == '[' || c == ']');
+    if host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost") {
         Ok(())
-    }
-
-    fn draw(&self, frame: &mut ratatui::Frame) {
-        let h = self.altitude().max(0.0);
-        let vel = self.velocity();
-        let speed = vel.length();
-        let r = self.asm.vessels[self.asm.active].state.pos;
-        let r_unit = r * (1.0 / r.length().max(1e-3));
-        let v_vert = dot(vel, r_unit);
-        // 避免接近零时在 -0/0 间闪烁。
-        let v_vert = if v_vert.abs() < 0.5 { 0.0 } else { v_vert };
-        let v_horiz = (vel - r_unit * v_vert).length();
-        let mass = self.asm.total_mass();
-        let fuel = self.asm.total_fuel();
-        let initial_fuel: f64 = self.initial_stages.iter().map(|s| s.fuel_mass).sum();
-        let fuel_pct = if initial_fuel > 0.0 {
-            (fuel / initial_fuel * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let thrust = self.asm.current_thrust();
-        let tw = if mass > 0.0 {
-            thrust / (mass * G0)
-        } else {
-            0.0
-        };
-
-        // 标题 + 底部 = 3行各
-        let [title_area, main_area, fuel_area, help_area] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(3),
-            Constraint::Length(3),
-        ])
-        .areas(frame.area());
-
-        // 左侧：遥测 + 发射场信息；右侧：轨道 + 级状态。
-        let [left_area, right_area] =
-            Layout::horizontal([Constraint::Percentage(33), Constraint::Percentage(67)])
-                .areas(main_area);
-
-        // 左侧再上下分割：遥测 + 发射场。
-        let [telem_area, pad_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(8)]).areas(left_area);
-
-        // === 标题栏 ===
-        let title = format!(
-            " orbitx 发射模拟器 — {}  {}  Stage: {}  (剩余 {} 级) ",
-            self.rocket_name,
-            fmt_time(self.met),
-            self.asm.active_name(),
-            self.asm.stage_count()
-        );
-        let status_tags = if self.paused {
-            " [暂停]"
-        } else if self.thrusting {
-            " [推力]"
-        } else {
-            ""
-        };
-        let gravity_tag = if self.auto_gravity_turn {
-            " [重力转向]"
-        } else {
-            ""
-        };
-        let warp_tag = if self.time_scale > 1.5 {
-            format!(" [{:.0}x]", self.time_scale)
-        } else {
-            String::new()
-        };
-        let mode_tag = if self.realtime { "[实时]" } else { "[可复现]" };
-        let mode_style = if self.realtime {
-            Style::default().fg(Color::Yellow).bold().bg(Color::Black)
-        } else {
-            Style::default().fg(Color::Green).bold().bg(Color::Black)
-        };
-        // 右侧标签：先拼接所有右侧 span（模式 + 状态 + 坠毁），再算填充。
-        let crash_tag = if !self.crash_msg.is_empty() {
-            format!(" !!! {} !!!", self.crash_msg)
-        } else {
-            String::new()
-        };
-        let right_spans = vec![
-            Span::styled(mode_tag, mode_style),
-            Span::styled(status_tags, Style::default().fg(Color::White).bg(Color::Black)),
-            Span::styled(gravity_tag, Style::default().fg(Color::Yellow).bg(Color::Black)),
-            Span::styled(warp_tag, Style::default().fg(Color::Cyan).bg(Color::Black)),
-            Span::styled(crash_tag, Style::default().fg(Color::Red).bold().bg(Color::Black)),
-        ];
-        let right_width: usize = right_spans.iter().map(|s| s.width()).sum();
-        // 有效宽度 = title_area 宽度 - 2（左右边框）。
-        let avail = title_area.width.saturating_sub(2) as usize;
-        let pad = avail.saturating_sub(ratatui::text::Text::from(title.as_str()).width() + right_width);
-        let mut title_spans = vec![
-            Span::styled(
-                title.clone(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-                    .bg(Color::Black),
-            ),
-            Span::styled(" ".repeat(pad), Style::default().bg(Color::Black)),
-        ];
-        title_spans.extend(right_spans);
-        let title_line = Line::from(title_spans);
-        let title_block = Block::default()
-            .borders(Borders::ALL)
-            .title(title_line)
-            .style(Style::default().fg(Color::White).bg(Color::Black));
-        frame.render_widget(title_block, title_area);
-
-        // === 左侧：遥测表格 ===
-        let s_alt = fmt_dist(h);
-        let s_vel = format!("{:.0} m/s", speed);
-        let s_vvert = format!("{:.0} m/s", v_vert);
-        let s_vhoriz = format!("{:.0} m/s", v_horiz);
-        let s_mass = fmt_mass(mass);
-        let s_fuel = format!("{:.0} kg", fuel);
-        let s_thrust = format!("{:.0} kN", (thrust / 1000.0).abs());
-        let s_tw = format!("{:.2}", tw.abs());
-        let s_thr = format!(
-            "{:.0}%",
-            if self.thrusting {
-                self.throttle * 100.0
-            } else {
-                0.0
-            }
-        );
-        let s_pitch = format!("{:.1}°", self.pitch().to_degrees());
-        let s_omega = format!("{:.2} °/s", self.pitch_rate().to_degrees());
-        let s_gimbal = format!("{:.2}°", self.gimbal_angle().to_degrees());
-
-        // 危险状态高亮颜色。
-        let danger = Style::default().fg(Color::Red).bold();
-        let warning = Style::default().fg(Color::Yellow).bold();
-        // 正常态：显式亮白（不能用 Style::default()，否则 fg 是终端默认色，
-        // 在深色背景下几乎看不见）。
-        let normal = Style::default().fg(Color::White);
-
-        // 高度负值 = 地下（危险）。
-        let alt_style = if self.altitude() < 0.0 {
-            danger
-        } else {
-            normal
-        };
-        // T/W < 1 = 推力不足（警告）。
-        let tw_style = if tw < 1.0 && self.thrusting {
-            warning
-        } else {
-            normal
-        };
-        // 燃料 < 20%（警告）或 0%（危险）。
-        let fuel_style = if fuel < 1.0 {
-            danger
-        } else if fuel_pct < 20.0 {
-            warning
-        } else {
-            normal
-        };
-        let fuel_cell = ratatui::widgets::Cell::from(s_fuel.as_str()).style(fuel_style);
-
-        // 标签列样式：青色加粗，便于与数值列区分、提升对比度。
-        let label_style = Style::default().fg(Color::Cyan).bold();
-        // 数值列默认样式：亮白，确保在深色终端背景上清晰可读。
-        let value_style = Style::default().fg(Color::White);
-
-        let rows = vec![
-            Row::new(vec![
-                ratatui::widgets::Cell::from("高度 Alt").style(label_style),
-                ratatui::widgets::Cell::from(s_alt.as_str()).style(alt_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("速度 Vel").style(label_style),
-                ratatui::widgets::Cell::from(s_vel.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("垂直 Vvert").style(label_style),
-                ratatui::widgets::Cell::from(s_vvert.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("水平 Vhoriz").style(label_style),
-                ratatui::widgets::Cell::from(s_vhoriz.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("质量 Mass").style(label_style),
-                ratatui::widgets::Cell::from(s_mass.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("燃料 Fuel").style(label_style),
-                fuel_cell,
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("推力 Thrust").style(label_style),
-                ratatui::widgets::Cell::from(s_thrust.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("推重比 T/W").style(label_style),
-                ratatui::widgets::Cell::from(s_tw.as_str()).style(tw_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("油门 Thr").style(label_style),
-                ratatui::widgets::Cell::from(s_thr.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("俯仰 Pitch").style(label_style),
-                ratatui::widgets::Cell::from(s_pitch.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("角速率 Rate").style(label_style),
-                ratatui::widgets::Cell::from(s_omega.as_str()).style(value_style),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("矢量 TVC").style(label_style),
-                ratatui::widgets::Cell::from(s_gimbal.as_str()).style(value_style),
-            ]),
-        ];
-        let telemetry = Table::new(
-            rows,
-            [Constraint::Percentage(45), Constraint::Percentage(55)],
-        )
-        .style(Style::default().fg(Color::White).bg(Color::Black))
-        .column_spacing(1)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" 遥测 Telemetry ")
-                .style(Style::default().fg(Color::White).bg(Color::Black)),
-        );
-        frame.render_widget(telemetry, telem_area);
-
-        // === 左侧底部：发射场信息 ===
-        let pos = self.asm.vessels[self.asm.active].state.pos;
-        let r_mag = pos.length();
-        // 计算经纬度（从 orbitx 左手系坐标）。
-        let lat = (pos.y / r_mag).asin().to_degrees();
-        let lng = pos.z.atan2(pos.x).to_degrees();
-        let alt = r_mag - EARTH_R;
-        let s_lat = fmt_dms(lat, "N", "S");
-        let s_lng = fmt_dms(lng, "E", "W");
-        let s_alt = fmt_alt(alt);
-        let launch_status = if self.launched { "已起飞" } else { "待命" };
-        let launch_style = if self.launched {
-            Style::default().fg(Color::Green).bg(Color::Black)
-        } else {
-            Style::default().fg(Color::Yellow).bg(Color::Black)
-        };
-        let pad_label = Style::default().fg(Color::Cyan).bold().bg(Color::Black);
-        let pad_value = Style::default().fg(Color::White).bg(Color::Black);
-        let pad_rows = vec![
-            Row::new(vec![
-                ratatui::widgets::Cell::from("纬度 Lat").style(pad_label),
-                ratatui::widgets::Cell::from(s_lat.as_str()).style(pad_value),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("经度 Lng").style(pad_label),
-                ratatui::widgets::Cell::from(s_lng.as_str()).style(pad_value),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("高度 Alt").style(pad_label),
-                ratatui::widgets::Cell::from(s_alt.as_str()).style(pad_value),
-            ]),
-            Row::new(vec![
-                ratatui::widgets::Cell::from("状态 Status").style(pad_label),
-                ratatui::widgets::Cell::from(launch_status).style(launch_style),
-            ]),
-        ];
-        let pad_table = Table::new(
-            pad_rows,
-            [Constraint::Percentage(45), Constraint::Percentage(55)],
-        )
-        .style(Style::default().fg(Color::White).bg(Color::Black))
-        .column_spacing(1)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" 发射场 Launchpad ")
-                .style(Style::default().fg(Color::White).bg(Color::Black)),
-        );
-        frame.render_widget(pad_table, pad_area);
-
-        // === 右侧：轨道参数 + 级状态 ===
-        let [orbit_area, stage_area] =
-            Layout::vertical([Constraint::Length(8), Constraint::Min(0)]).areas(right_area);
-
-        // 轨道参数。
-        let r_mag = r.length();
-        let v_circular = (EARTH_GM / r_mag).sqrt();
-        let energy = speed * speed / 2.0 - EARTH_GM / r_mag;
-        let energy_margin = EARTH_GM / r_mag * 0.01;
-
-        let mut orbit_lines: Vec<Line> = Vec::new();
-        if v_horiz > v_circular * 0.5 && energy < -energy_margin {
-            let el = Elements::calculate(r, vel, EARTH_GM, 0.0);
-            let ap = (el.ap_dist() - EARTH_R) / 1e3;
-            let pe = (el.pe_dist() - EARTH_R) / 1e3;
-            orbit_lines.push(Line::from(format!(" ApD     {:>8.0} km", ap)));
-            if pe > -1000.0 {
-                orbit_lines.push(Line::from(format!(" PeD     {:>8.0} km", pe)));
-            } else {
-                orbit_lines.push(Line::from(vec![
-                    Span::raw(" PeD     "),
-                    Span::styled(
-                        format!("{:>8.0} km (亚轨道)", pe),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                ]));
-            }
-            let t_min = el.orbit_t() / 60.0;
-            if t_min > 0.0 && t_min < 1e8 {
-                orbit_lines.push(Line::from(format!(" Period  {:>8.0} min", t_min)));
-            }
-        } else if energy > energy_margin && speed > 100.0 {
-            orbit_lines.push(Line::from(vec![Span::styled(
-                " (逃逸轨道 escape)",
-                Style::default().fg(Color::Magenta),
-            )]));
-        } else {
-            orbit_lines.push(Line::from(Span::styled(
-                " (亚轨道 suborbital)",
-                Style::default().fg(Color::Cyan),
-            )));
-        }
-        orbit_lines.push(Line::from(format!(" Energy  {:>8.1} MJ/kg", energy / 1e6)));
-        let orbit_text = Paragraph::new(orbit_lines)
-            .style(Style::default().fg(Color::White).bg(Color::Black))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" 轨道 Orbit ")
-                    .style(Style::default().fg(Color::White).bg(Color::Black)),
-            );
-        frame.render_widget(orbit_text, orbit_area);
-
-        // 级状态。
-        let stage_rows: Vec<Row> = self
-            .asm
-            .vessels
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let fuel_bar = if v.thrusters.is_empty() || v.fuel_mass == 0.0 {
-                    "—".to_string()
-                } else {
-                    let init_fuel = self
-                        .initial_stages
-                        .get(i)
-                        .map(|s| s.fuel_mass)
-                        .unwrap_or(1.0);
-                    let pct = if init_fuel > 0.0 {
-                        (v.fuel_mass / init_fuel * 10.0) as usize
-                    } else {
-                        0
-                    };
-                    format!(
-                        "[{}{}] {:.0} kg",
-                        "#".repeat(pct),
-                        ".".repeat(10 - pct.min(10)),
-                        v.fuel_mass
-                    )
-                };
-                let status = if v.detached {
-                    "DETACHED"
-                } else if i == self.asm.active {
-                    "ACTIVE"
-                } else {
-                    "attached"
-                };
-                let style = if i == self.asm.active && !v.detached {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
-                } else if v.detached {
-                    Style::default().fg(Color::DarkGray).bg(Color::Black)
-                } else {
-                    Style::default().fg(Color::White).bg(Color::Black)
-                };
-                Row::new(vec![v.name.clone(), fuel_bar, status.to_string()]).style(style)
-            })
-            .collect();
-        let stage_table = Table::new(
-            stage_rows,
-            [
-                Constraint::Percentage(25),
-                Constraint::Percentage(50),
-                Constraint::Percentage(25),
-            ],
-        )
-        .header(
-            Row::new(vec!["Stage", "Fuel", "Status"])
-                .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        )
-        .style(Style::default().fg(Color::White).bg(Color::Black))
-        .column_spacing(1)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" 级状态 Stages ")
-                .style(Style::default().fg(Color::White).bg(Color::Black)),
-        );
-        frame.render_widget(stage_table, stage_area);
-
-        // === 底部：燃料条 + 快捷键 ===
-        let fuel_ratio = (fuel_pct / 100.0).clamp(0.0, 1.0);
-        let fuel_color = if fuel_ratio < 0.2 {
-            Color::Red
-        } else if fuel_ratio < 0.5 {
-            Color::Yellow
-        } else {
-            Color::Green
-        };
-        let fuel_gauge = Gauge::default()
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" 燃料 Fuel ")
-                    .style(Style::default().fg(Color::White).bg(Color::Black)),
-            )
-            .ratio(fuel_ratio)
-            .gauge_style(Style::default().fg(fuel_color).bg(Color::Black))
-            .style(Style::default().fg(Color::White).bg(Color::Black));
-        frame.render_widget(fuel_gauge, fuel_area);
-
-        let key_style = Style::default().fg(Color::Cyan).bold().bg(Color::Black);
-        let desc_style = Style::default().fg(Color::White).bg(Color::Black);
-        let help_text = Line::from(vec![
-            Span::styled(" W", key_style),
-            Span::styled(" 推力  ", desc_style),
-            Span::styled("S", key_style),
-            Span::styled(" 分离  ", desc_style),
-            Span::styled("↑↓", key_style),
-            Span::styled(" 油门  ", desc_style),
-            Span::styled("←→", key_style),
-            Span::styled(" 俯仰  ", desc_style),
-            Span::styled("G", key_style),
-            Span::styled(" 重力转向  ", desc_style),
-            Span::styled("Space", key_style),
-            Span::styled(" 暂停  ", desc_style),
-            Span::styled("+/-", key_style),
-            Span::styled(" 加速  ", desc_style),
-            Span::styled("R", key_style),
-            Span::styled(" 重置  ", desc_style),
-            Span::styled("Q", Style::default().fg(Color::Red).bold().bg(Color::Black)),
-            Span::styled(" 退出", desc_style),
-        ]);
-        let help = Paragraph::new(help_text).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" 控制 Controls ")
-                .style(Style::default().fg(Color::White).bg(Color::Black)),
-        );
-        frame.render_widget(help, help_area);
-
-        // === 坠毁对话框（反色覆盖层） ===
-        if !self.crash_msg.is_empty() {
-            let invert = Style::default().bg(Color::Red).fg(Color::White);
-            let invert_bold = Style::default().bg(Color::Red).fg(Color::White).bold();
-            let dialog = Paragraph::new(vec![
-                Line::raw(""),
-                Line::from(Span::styled("!!! 坠毁 CRASH !!!", invert_bold)),
-                Line::raw(""),
-                Line::from(Span::styled(self.crash_msg.as_str(), invert)),
-                Line::raw(""),
-                Line::from(Span::styled("按 R 重置  /  Press R to reset", invert)),
-            ])
-            .alignment(ratatui::layout::Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(" !!! ", invert_bold))
-                    .style(invert),
-            );
-
-            let area = frame.area();
-            let dialog_area =
-                ratatui::layout::Rect::new(area.width / 2 - 25, area.height / 2 - 5, 50, 10);
-            frame.render_widget(dialog, dialog_area);
-        }
-    }
-}
-
-fn fmt_dist(m: f64) -> String {
-    if m.abs() >= 1000.0 {
-        format!("{:.1} km", m / 1e3)
     } else {
-        format!("{:.0} m", m)
+        Err(format!(
+            "cross-device Zenoh refused: `{original}` (host `{host}`)"
+        ))
     }
 }
 
-fn fmt_mass(kg: f64) -> String {
-    if kg >= 1000.0 {
-        format!("{:.1} t", kg / 1000.0)
-    } else {
-        format!("{:.0} kg", kg)
+/// `--control` / `--workflow` 互斥与路径预检（对齐 runtime 文案）。
+fn validate_control_args(args: &CliArgs) -> Result<(), String> {
+    match (&args.control, &args.workflow) {
+        (Some(_), Some(_)) => Err("--control 与 --workflow 互斥，请只指定其一".into()),
+        (None, Some(path)) => {
+            if !path.exists() {
+                return Err(format!("--workflow 文件不存在：{}", path.display()));
+            }
+            Ok(())
+        }
+        (Some(_), None) | (None, None) => Ok(()),
     }
 }
 
-/// 内置火箭别名 → TOML 内容。
-fn builtin_rocket(arg: &str) -> Option<&'static str> {
-    let map: &[(&str, &str, &str)] = &[
-        (
-            "falcon9",
-            "Falcon 9 (SpaceX)",
-            include_str!("../../orbitx-config/presets/falcon9.toml"),
-        ),
-        (
-            "saturnv",
-            "Saturn V (NASA)",
-            include_str!("../../orbitx-config/presets/saturn_v.toml"),
-        ),
-        (
-            "lm5",
-            "长征五号 Long March 5",
-            include_str!("../../orbitx-config/presets/long_march_5.toml"),
-        ),
-        (
-            "lm2f",
-            "长征二号F Long March 2F",
-            include_str!("../../orbitx-config/presets/long_march_2f.toml"),
-        ),
-        (
-            "lm7",
-            "长征七号 Long March 7",
-            include_str!("../../orbitx-config/presets/long_march_7.toml"),
-        ),
-        (
-            "lm9",
-            "长征九号 Long March 9",
-            include_str!("../../orbitx-config/presets/long_march_9.toml"),
-        ),
+/// 发射场：显式 `--launchpad`，否则默认 sim-rocket 单源 lp_default.toml（默认发射场，场区为海南文昌）。
+fn resolve_launchpad(args: &CliArgs) -> Result<PathBuf, String> {
+    if let Some(ref p) = args.launchpad {
+        return Ok(p.clone());
+    }
+    let candidates = [
+        // workspace 布局：orbitx/crates/orbitx-cli → SimRocket/sim-rocket（单源）
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sim-rocket/launchpads/lp_default.toml"),
+        // cwd = SimRocket / orbitx / 导出旁路目录
+        PathBuf::from("sim-rocket/launchpads/lp_default.toml"),
+        PathBuf::from("../sim-rocket/launchpads/lp_default.toml"),
+        PathBuf::from("launchpads/lp_default.toml"),
     ];
-    for (alias, _name, toml) in map {
-        if *alias == arg {
-            return Some(toml);
+    for p in candidates {
+        if p.is_file() {
+            return Ok(p.canonicalize().unwrap_or(p));
+        }
+    }
+    Err(
+        "找不到默认发射场 lp_default.toml（sim-rocket/launchpads/ 单源）；请显式传 --launchpad <lp_xxx.toml>"
+            .into(),
+    )
+}
+
+fn runtime_argv(args: &CliArgs) -> Result<Vec<String>, String> {
+    let ephemeris = args
+        .ephemeris_data
+        .clone()
+        .unwrap_or_else(|| orbitx_environment::resolve_ephemeris_data(None));
+    let mut argv = vec![
+        "--rocket".into(),
+        orbitx_config::expand_rocket_spec(&args.rocket)
+            .display()
+            .to_string(),
+        "--scenario".into(),
+        args.scenario.clone(),
+    ];
+    if let Some(path) = &args.workflow {
+        argv.push("--workflow".into());
+        argv.push(path.display().to_string());
+    } else {
+        let control = args.control.unwrap_or(ControlArg::Target);
+        argv.push("--control".into());
+        argv.push(match control {
+            ControlArg::Base => "base".into(),
+            ControlArg::Target => "target".into(),
+        });
+    }
+    argv.extend([
+        "--zenoh-endpoint".into(),
+        args.zenoh_endpoint.clone(),
+        "--sim-dt".into(),
+        args.sim_dt.to_string(),
+        "--drive".into(),
+        "self-paced".into(),
+        "--log-dir".into(),
+        args.log_dir.display().to_string(),
+        "--ephemeris-data".into(),
+        ephemeris.display().to_string(),
+    ]);
+    argv.push("--recorder-enabled".into());
+    argv.push(args.recorder_enabled.to_string());
+    if args.recorder_enabled {
+        argv.push("--recorder-dir".into());
+        argv.push(args.recorder_dir.display().to_string());
+    }
+    if let Some(pkg) = resolve_surface_package(args) {
+        argv.push("--surface-package".into());
+        argv.push(pkg.display().to_string());
+        if let Some(lv) = args.surface_working_max_level {
+            argv.push("--surface-working-max-level".into());
+            argv.push(lv.to_string());
+        }
+    }
+    let lp = resolve_launchpad(args)?;
+    argv.push("--launchpad".into());
+    argv.push(lp.display().to_string());
+    if let Some(pad) = &args.pad {
+        argv.push("--pad".into());
+        argv.push(pad.clone());
+    }
+    if let Some(h) = args.heading_deg {
+        argv.push("--heading-deg".into());
+        argv.push(h.to_string());
+    }
+    if let Some(m) = args.mjd {
+        argv.push("--mjd".into());
+        argv.push(m.to_string());
+    }
+    Ok(argv)
+}
+
+/// Explicit `--surface-package`, or default `simrocket_earth/packages/physical` when scenario is `earth`.
+fn resolve_surface_package(args: &CliArgs) -> Option<PathBuf> {
+    if let Some(ref p) = args.surface_package {
+        return Some(p.clone());
+    }
+    if !args.scenario.eq_ignore_ascii_case("earth") {
+        return None;
+    }
+    default_earth_surface_package()
+}
+
+fn default_earth_surface_package() -> Option<PathBuf> {
+    // 共享物理包（visual 分档由 Godot 侧加载，orbitx 不读）。
+    let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../simrocket_earth/packages/physical"),
+        PathBuf::from("simrocket_earth/packages/physical"),
+        PathBuf::from("../simrocket_earth/packages/physical"),
+    ];
+    for p in candidates {
+        if p.join("manifest.toml").is_file() {
+            return Some(p.canonicalize().unwrap_or(p));
         }
     }
     None
 }
 
-fn print_available() {
-    eprintln!("可用火箭：");
-    eprintln!("  falcon9     Falcon 9 (SpaceX)");
-    eprintln!("  saturnv     Saturn V (NASA)");
-    eprintln!("  lm5         长征五号 Long March 5");
-    eprintln!("  lm2f        长征二号F Long March 2F");
-    eprintln!("  lm7         长征七号 Long March 7");
-    eprintln!("  lm9         长征九号 Long March 9");
-    eprintln!();
-    eprintln!("用法：cargo run -p orbitx-cli -- <名称|文件路径> [--realtime]");
+struct AppState {
+    slice: Slice,
+    /// 本地油门指令镜像（冷启动 0；W 拉满）。
+    throttle: f64,
+    pitch_target: f64,
+    yaw_target: f64,
+    gravity_turn: bool,
+    /// 纯本地 UI：Primary | Detached{list_idx → slice.detached}。
+    focus: SliceFocus,
+    exit: bool,
+    last_auto_sep_step: u64,
+    /// 着陆成功/发射失败终局已由 CLI 发送过 Pause（一次性守卫）。
+    outcome_pause_sent: bool,
+    /// 已展示的爆炸事件（born_t_ms, vessel）去重哨兵。
+    seen_explosions: std::collections::HashSet<(u64, u32)>,
 }
 
-fn main() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // --realtime 标志：启用墙钟驱动（默认关闭 = 固定步长可复现）。
-    let realtime = args.iter().any(|a| a == "--realtime");
-    let args: Vec<String> = args.into_iter().filter(|a| a != "--realtime").collect();
-
-    let toml_str: String = if args.is_empty() {
-        // 默认 Falcon 9。
-        include_str!("../../orbitx-config/presets/falcon9.toml").to_string()
-    } else {
-        let arg = &args[0];
-        // 先检查是否为文件路径。
-        let path = std::path::Path::new(arg);
-        if path.exists() {
-            std::fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("读取文件失败：{e}");
-                std::process::exit(1);
-            })
-        } else if let Some(toml) = builtin_rocket(arg) {
-            toml.to_string()
-        } else {
-            eprintln!("未知火箭：{arg}");
-            eprintln!();
-            print_available();
-            std::process::exit(1);
+impl AppState {
+    fn new() -> Self {
+        Self {
+            slice: Slice::default(),
+            throttle: 0.0,
+            pitch_target: 0.0,
+            yaw_target: 0.0,
+            gravity_turn: false,
+            focus: SliceFocus::Primary,
+            exit: false,
+            last_auto_sep_step: 0,
+            outcome_pause_sent: false,
+            seen_explosions: std::collections::HashSet::new(),
         }
-    };
+    }
 
-    let config = RocketConfig::from_toml_str(&toml_str).unwrap_or_else(|e| {
-        eprintln!("解析火箭配置失败：{e}");
-        std::process::exit(1);
-    });
-    let stages = rocket_to_stages(&config);
+    fn controls_enabled(&self) -> bool {
+        self.focus.controls_enabled() && !self.terminal()
+    }
 
-    // 检查是否有第二个参数作为场景文件。
-    let scenario: Option<ScenarioConfig> = if args.len() >= 2 {
-        let scen_path = std::path::Path::new(&args[1]);
-        if scen_path.exists() {
-            match ScenarioConfig::from_file(scen_path) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    eprintln!("解析场景配置失败：{e}");
-                    None
+    /// 任一终局（坠毁/着陆成功/发射失败）已上报。
+    fn terminal(&self) -> bool {
+        !self.slice.crash_msg.is_empty()
+            || !self.slice.landed_msg.is_empty()
+            || !self.slice.launch_failed_msg.is_empty()
+    }
+
+    fn cycle_focus(&mut self) {
+        self.focus.cycle(self.slice.detached.len());
+    }
+}
+
+async fn drain_slices(
+    sub: &zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>,
+    state: &mut AppState,
+) {
+    while let Ok(Some(sample)) = sub.try_recv() {
+        let bytes = sample.payload().to_bytes();
+        if let Ok(s) = decode_slice(&bytes) {
+            // PLAN_2 爆炸事件日志行（CLI 最小展示；按 (born_t_ms, vessel) 去重）
+            for ev in &s.explosion_events {
+                let key = (ev.born_t_ms, ev.vessel);
+                if state.seen_explosions.insert(key) {
+                    eprintln!(
+                        "[爆炸] vessel #{} t={}ms",
+                        ev.vessel, ev.born_t_ms
+                    );
                 }
             }
-        } else {
-            None
+            state.slice = s;
+            state.focus.clamp(state.slice.detached.len());
+            state.gravity_turn = state.slice.gravity_turn;
+            if state.slice.pitch_target.is_finite() {
+                state.pitch_target = state.slice.pitch_target;
+            }
+            if state.slice.yaw_target.is_finite() {
+                state.yaw_target = state.slice.yaw_target;
+            }
         }
-    } else {
-        None
-    };
+    }
+}
 
-    let mut app = App::new(&stages, &config.name);
-    app.realtime = realtime;
+async fn maybe_auto_separate(client: &ZenohClient, state: &mut AppState) {
+    if !state.controls_enabled() {
+        return;
+    }
+    if state.slice.step_index == state.last_auto_sep_step {
+        return;
+    }
+    if should_auto_separate(&state.slice) {
+        let _ = client.separate().await;
+        state.last_auto_sep_step = state.slice.step_index;
+    }
+}
 
-    // 应用场景配置。
-    if let Some(ref scn) = scenario {
-        if let Some(ship) = scn.ships.first() {
-            if ship.status == "orbiting" {
-                if let (Some(rpos), Some(rvel)) = (ship.rpos, ship.rvel) {
-                    let init_state = StateVectors {
-                        pos: Vec3::new(rpos[0], rpos[1], rpos[2]),
-                        vel: Vec3::new(rvel[0], rvel[1], rvel[2]),
-                        ..Default::default()
-                    };
-                    let half_h: f64 = stages.iter().map(|s| s.length).sum::<f64>() / 2.0;
-                    // 轨道起始不需要发射台。
-                    let radial = init_state.pos * (1.0 / init_state.pos.length().max(1e-3));
-                    let pos = init_state.pos + radial * half_h;
-                    app.asm = Assembly::new(
-                        &stages,
-                        StateVectors {
-                            pos,
-                            vel: init_state.vel,
-                            ..Default::default()
-                        },
-                    );
-                    app.initial_pos = pos;
-                    app.launched = true;
-                }
-            } else if ship.status == "landed" {
-                // 使用场景中的经纬度定位。
-                if let (Some(lng), Some(lat)) = (ship.longitude, ship.latitude) {
-                    let lng_r = lng.to_radians();
-                    let lat_r = lat.to_radians();
-                    let pos = Vec3::new(
-                        EARTH_R * lat_r.cos() * lng_r.cos(),
-                        EARTH_R * lat_r.sin(),
-                        EARTH_R * lat_r.cos() * lng_r.sin(),
-                    );
-                    let half_h: f64 = stages.iter().map(|s| s.length).sum::<f64>() / 2.0;
-                    let radial = pos * (1.0 / pos.length());
-                    let pos_with_offset = pos + radial * half_h;
-                    app.asm = Assembly::new(
-                        &stages,
-                        StateVectors {
-                            pos: pos_with_offset,
-                            ..Default::default()
-                        },
-                    );
-                    app.initial_pos = pos_with_offset;
-                }
-                // 应用燃料液位。
-                if let Some(ref fuel_levels) = ship.fuel_level {
-                    for (i, &level) in fuel_levels.iter().enumerate() {
-                        if i < app.asm.vessels.len() {
-                            let max_fuel = app.initial_stages[i].fuel_mass;
-                            app.asm.vessels[i].fuel_mass = max_fuel * level;
-                        }
-                    }
+async fn handle_key(
+    client: &ZenohClient,
+    state: &mut AppState,
+    key: KeyCode,
+    modifiers: KeyModifiers,
+) {
+    if state.terminal() {
+        match key {
+            KeyCode::Char('r') => {
+                let _ = client.reset().await;
+                state.throttle = 0.0;
+                state.focus = SliceFocus::Primary;
+                state.outcome_pause_sent = false;
+            }
+            KeyCode::Char('q') | KeyCode::Esc => state.exit = true,
+            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => state.exit = true,
+            _ => {}
+        }
+        return;
+    }
+
+    match key {
+        KeyCode::Char('q') | KeyCode::Esc => {
+            state.exit = true;
+            return;
+        }
+        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+            state.exit = true;
+            return;
+        }
+        KeyCode::Char('c') | KeyCode::Char('C') => {
+            state.cycle_focus();
+            return;
+        }
+        KeyCode::Char(' ') => {
+            if state.slice.paused {
+                let _ = client.resume().await;
+            } else {
+                let _ = client.pause().await;
+            }
+            return;
+        }
+        KeyCode::Char('r') => {
+            let _ = client.reset().await;
+            state.throttle = 0.0;
+            state.focus = SliceFocus::Primary;
+            state.outcome_pause_sent = false;
+            return;
+        }
+        KeyCode::Char('+') | KeyCode::Char('=') => {
+            let w = (state.slice.warp * 2.0).clamp(0.125, 32.0);
+            let _ = client.set_warp(w).await;
+            return;
+        }
+        KeyCode::Char('-') => {
+            let w = (state.slice.warp / 2.0).clamp(0.125, 32.0);
+            let _ = client.set_warp(w).await;
+            return;
+        }
+        _ => {}
+    }
+
+    if !state.controls_enabled() {
+        return;
+    }
+
+    match key {
+        KeyCode::Char('w') => {
+            if state.throttle < 1e-6 {
+                state.throttle = 1.0;
+            } else {
+                state.throttle = 0.0;
+            }
+            let _ = client.set_throttle(state.throttle).await;
+        }
+        KeyCode::Char('s') => {
+            let _ = client.separate().await;
+        }
+        KeyCode::Up => {
+            state.throttle = (state.throttle + 0.1).min(1.0);
+            let _ = client.set_throttle(state.throttle).await;
+        }
+        KeyCode::Down => {
+            state.throttle = (state.throttle - 0.1).max(0.0);
+            let _ = client.set_throttle(state.throttle).await;
+        }
+        KeyCode::Left => {
+            state.pitch_target = (state.pitch_target - 1.0_f64.to_radians()).max(0.0);
+            state.gravity_turn = false;
+            let _ = client
+                .set_attitude(state.pitch_target, state.yaw_target)
+                .await;
+        }
+        KeyCode::Right => {
+            state.pitch_target = (state.pitch_target + 1.0_f64.to_radians())
+                .min(std::f64::consts::FRAC_PI_2);
+            state.gravity_turn = false;
+            let _ = client
+                .set_attitude(state.pitch_target, state.yaw_target)
+                .await;
+        }
+        KeyCode::Char('g') => {
+            state.gravity_turn = !state.gravity_turn;
+            let _ = client.set_gravity_turn(state.gravity_turn).await;
+        }
+        // 图工作流点火。`w` 仍是油门切换，不占用。
+        KeyCode::Char('i') => {
+            let _ = client.workflow_ignite().await;
+        }
+        _ => {}
+    }
+}
+
+async fn run_tui(client: &ZenohClient, state: &mut AppState) -> std::io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = run_loop(client, state, &mut terminal).await;
+    ratatui::restore();
+    result
+}
+
+async fn run_loop(
+    client: &ZenohClient,
+    state: &mut AppState,
+    terminal: &mut DefaultTerminal,
+) -> std::io::Result<()> {
+    let sub = client
+        .declare_slice_sub()
+        .await
+        .map_err(|e| std::io::Error::other(e))?;
+
+    while !state.exit {
+        drain_slices(&sub, state).await;
+        // 着陆成功/发射失败：runtime 只上报，CLI 负责暂停步进（一次性）。
+        if (!state.slice.landed_msg.is_empty() || !state.slice.launch_failed_msg.is_empty())
+            && !state.outcome_pause_sent
+        {
+            let _ = client.pause().await;
+            state.outcome_pause_sent = true;
+        }
+        maybe_auto_separate(client, state).await;
+
+        terminal.draw(|frame| ui::draw(frame, &state.slice, state.focus, state.throttle))?;
+
+        if event::poll(Duration::from_millis(16))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    handle_key(client, state, key.code, key.modifiers).await;
                 }
             }
         }
     }
+    Ok(())
+}
 
-    ratatui::run(|terminal| app.run(terminal))
+async fn run_smoke(client: &ZenohClient, state: &mut AppState, secs: f64) -> Result<(), String> {
+    let sub = client.declare_slice_sub().await?;
+    let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.1) + 2.0);
+    // 自动点火以便 smoke 有运动。
+    state.throttle = 1.0;
+    client.set_throttle(1.0).await?;
+
+    loop {
+        drain_slices(&sub, state).await;
+        maybe_auto_separate(client, state).await;
+        let sim_s = state.slice.sim_t as f64 / 1000.0;
+        if sim_s >= secs {
+            for st in &state.slice.stages {
+                eprintln!(
+                    "smoke stage: {} throttle={:.3} firing={}",
+                    st.name, st.throttle, st.firing
+                );
+            }
+            eprintln!(
+                "smoke ok: sim_t={sim_s:.2}s alt={:.1}m launched={} stages={}",
+                state
+                    .slice
+                    .focus
+                    .as_ref()
+                    .map(|f| f.altitude)
+                    .unwrap_or(0.0),
+                state.slice.launched,
+                state.slice.stages.len()
+            );
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "smoke timeout waiting for {secs}s sim (got {sim_s:.2}s)"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = CliArgs::parse();
+    if let Err(e) = validate_zenoh_endpoint(&args.zenoh_endpoint) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    if let Err(e) = validate_control_args(&args) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    if let Err(e) = orbitx_config::load_rocket_source(&args.rocket) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+
+    let exe = match find_runtime_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let argv = match runtime_argv(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    eprintln!("spawn {} {}", exe.display(), argv.join(" "));
+    let mut child = match RuntimeChild::spawn(&exe, &argv) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    // 等 runtime 监听。
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    match child.try_wait() {
+        Ok(Some(st)) => {
+            eprintln!("orbitx-runtime 已退出 ({st})，火箭未加载");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("检查 orbitx-runtime 状态失败：{e}");
+            child.kill_and_wait();
+            std::process::exit(1);
+        }
+        Ok(None) => {}
+    }
+
+    let client = match ZenohClient::connect(&args.zenoh_endpoint).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("zenoh connect failed: {e}");
+            child.kill_and_wait();
+            std::process::exit(1);
+        }
+    };
+
+    let mut state = AppState::new();
+    let run_result = if let Some(secs) = args.smoke {
+        run_smoke(&client, &mut state, secs)
+            .await
+            .map_err(|e| std::io::Error::other(e))
+    } else {
+        run_tui(&client, &mut state).await
+    };
+
+    let _ = client.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    child.kill_and_wait();
+
+    if let Err(e) = run_result {
+        eprintln!("cli error: {e}");
+        std::process::exit(1);
+    }
 }
