@@ -122,10 +122,15 @@ Vessel）。
 |---|---|---|
 | 动压 `max_dynamic_pressure_pa` | 45,000 Pa | 30,000 Pa |
 | 蒙皮温度 `max_temp_k` | 450 K | 350 K |
-| 承载 `max_load_accel_mps2` | `max_load_n 15,700 N ÷ m_sup`（≈8g 口径） | `max_load_n 37,700 N ÷ m_sup`（≈8g） |
-| 触地 `max_touchdown_dv_mps` | `J_cap 1,000 N·s ÷ m_sup` | `J_cap 2,400 N·s ÷ m_sup` |
+| 承载 `max_load_accel_mps2` | `max_load_n 75,000 N ÷ m_sup` | `max_load_n 215,000 N ÷ m_sup` |
+| 触地 `max_touchdown_dv_mps` | `J_cap 4,779 N·s ÷ m_sup` | `J_cap 13,684 N·s ÷ m_sup` |
 
-> 承载/触地两行随 `m_sup`（挂接子树满载）派生，故以配额原值登记（§2 推导口径）。
+> 上表四行为**机器冻结值**（2026-12-05 验收同步）：来源 = INS-NUM
+> `verify_part_calibration.py` §8.5 结构两级极限段当前输出（罩级 75,000 N /
+> J_cap 4,779 N·s；载荷级 215,000 N / J_cap 13,684 N·s；q/temp 字面不变）——
+> 脚本为唯一数值口径，本文档表值随其重跑联动，禁止手改。承载/触地两行随
+> `m_sup`（挂接子树满载）派生为级阈值（§2 推导口径）；此二值为 payload_satbus
+> 示例定值（工程配额声明，来源双落档见新零件一页），非逐案例精确校准。
 
 **配对差分验收口径（R-5 / WB-1）**：同一飞行剖面探针，diagnostics 机器读数
 `q ∈ (30, 45] kPa` 带内——对接态模块**必须存活**、抛罩态模块**必须解体**
