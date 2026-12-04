@@ -209,6 +209,61 @@ pub enum Control {
 
 渲染显示步进后数据。会话暂停/倍速等**不**经 Controller/WorkFlow。
 
+**payload_satbus 扩展（R-7/R-8，2026-12-04）**：RCS 直驱写轴注册表与 KillRot tick
+挂接遵守冻结顺序——控制 tick → `GraphWorkFlow::take_rcs_written()` → killrot tick
+（控制 tick 之后、结构判定之前；单测 WB-4 固化，详见下节）。
+
+## KillRot 消旋（payload_satbus R-8；v4 量纲闭合离散律）
+
+**新模块**：`crates/orbitx-controller/src/killrot/`（INS-OC）。载荷激活序列开启
+RCS 后自动消旋；退出阈值 `|ω| < 1e-5 rad/s`（`killrot::EXIT_OMEGA_RAD_S`）。
+
+**控制律（实现权威 = 需求 R-8 v4；公式出处 = 经典刚体动力学，Goldstein
+《Classical Mechanics》第 5 章）**：
+
+```text
+主轴系（I = diag(I_x, I_y, I_z) 绝对惯量 kg·m²（Vessel::inertia_about_com）；
+ω 体体系 rad/s；dt = 物理步长）：
+  τ_i = I_i·ω_i/dt + (I_k − I_j)·ω_j·ω_k        （(i,j,k) 为循环序）
+  level_i = clamp(τ_i / τ_max_i, −1, +1)
+  τ_max_i（MaxAngularMoment）= 旋转组推力和 × 力臂
+                              = (max_thrust/2) × size（add_default_rcs 布局）
+写 6 旋转组（经 set_attitude_rot）；|ω| < 1e-5 → 释放 6 组、armed → idle。
+```
+
+**量纲闭合（机器证明级，WB-2）**：两项同为 N·m 方可相加；任取 ω/I/dt 按律写
+level 经真实执行器一步后 ω′ ≈ 0（±1e-12 相对容差）。律的 `τ_i` 语义 = 一步归零
+所需动力学力矩的取反（τ_i = −T_req_i，三轴循环序逐轴成立）；level 映射的执行器
+力矩方向符号由布局实测（`axis_pos_level_torque_sign` 读正组首喷口 r×F 主导轴），
+不硬编码组语义。
+
+**orbiter 字面公式量纲不一致结论（仅行为参照，禁照抄）**：orbiter
+`Vessel.cpp:3890-3917`（KillRot navmode）第一项 `−ω·I·SimDT` 为**角动量量纲**
+（kg·m²/s × s），第二项 `(I_k−I_j)·ω_j·ω_k` 为**力矩量纲**（N·m），直接相加不
+闭合——第一项实际贡献 ∝ SimDT、数值上可忽略，行为退化为「主要补偿陀螺耦合项」
+的近似 bang-bang。单测 `wb2_orbiter_literal_formula_fails_same_harness` 以同一
+断言架固化「字面公式无法一步归零」的机器证明。orbiter 的组选择逻辑
+（arot>0 → 正组）与 `set_attitude_rot` 正负组映射逐轴等价，此行为参照成立。
+
+**触发与优先级（冻结）**：
+1. **臂控**：`rcs_enabled == true` 且 vessel 存在 RCS 旋转组且未被销毁
+   （per-vessel：!detached && !crashed && !destroyed）；
+2. **TargetController 引导中不介入**：`attitude_targets_opt().is_some()` 同源判定
+   （宿主传入 `guidance_active`）→ 本拍整体 no-op（bang-bang 优先防打架）；
+3. **直驱轴不覆盖**：`GraphWorkFlow::take_rcs_written()` 登记的本拍
+   `(vessel_index, axis)` 命中轴跳过，其余轴照写；
+4. **燃料耗尽**：RCS 无燃料无推力 → level 写入无效、模式保持 armed、无崩溃无
+   错误刷屏（FM-7，声明性；`wb4_fuel_exhausted_armed_suspended` 固化）。
+
+退出后 armed **不**自动重臂（防阈值附近抖动；宿主激活序列显式 `arm()` 才重入，
+`wb3_exit_does_not_rearm` 固化）。
+
+**RCS 真值通道扩展注记（super 类图扩口，冻结）**：`apply_input` WorkFlow 臂增加
+`InputCmd::SetRcsEnabled` 处理（WorkFlow 控制态存 `rcs_enabled` 标志 +
+`rcs_state()` 回读，缺省 false 零回归）——属 orbitx-runtime 接线（INS-OR）；本
+crate 侧配套 = 图 RCS 直驱写轴注册表（`GraphWorkFlow::take_rcs_written()`，OC↔OR
+冻结接口）与 KillRot tick 入口。
+
 ## 热路径性能
 
 稳态每 tick 零堆分配：

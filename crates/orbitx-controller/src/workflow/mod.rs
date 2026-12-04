@@ -162,6 +162,24 @@ pub struct WorkFlowDesc {
     pub steps: Option<Vec<StepDesc>>,
 }
 
+/// 驱动写入模式（WORKFLOW.md §5.7，设计文档 §10）：`target` = 绝对目标值
+/// （**serde 缺省**，旧 wf 无字段零迁移零回归）；`delta` = 相对增量——激活时刻
+/// 当前目标值 ± Δ，钳制（俯仰/仰角 ±90°、油门 0~1）在 orbitx 驱动激活写入处
+/// 执行（graph `exec_drive` delta 分支）。纯参数语义：不新增驱动类型。
+///
+/// 载体（同构增字段）：[`TargetModeDesc::NoseTo`] / [`TargetModeDesc::PitchTo`]
+/// / graph `ActionDrive::Throttle` 三处；键名 `write`（`mode` 已被
+/// [`TargetModeDesc`] 的 serde tag 占用）。其余 TargetMode 变体无值输入项 /
+/// 动态路径引导（§10.1 白名单），不带此字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// 绝对目标值（现状语义）。
+    Target,
+    /// 相对增量（延时循环每次激活累加一次 Δ）。
+    Delta,
+}
+
 /// 目标导向模式（TOML 友好；`#[serde(tag = "mode")]` 内联表示）。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "mode")]
@@ -169,7 +187,16 @@ pub enum TargetModeDesc {
     #[serde(rename = "vertical_hold")]
     VerticalHold { throttle: f64 },
     #[serde(rename = "pitch_to")]
-    PitchTo { pitch: f64, yaw: f64, throttle: f64 },
+    PitchTo {
+        pitch: f64,
+        yaw: f64,
+        throttle: f64,
+        /// 写入模式（[`WriteMode`]，WORKFLOW.md §5.7）：缺省 `target`（None）=
+        /// pitch 为绝对目标值；`delta` = pitch 为增量量（激活写入处钳 ±90°）。
+        /// 主标量集 = pitch（yaw / throttle 恒绝对，§10 增量口径）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write: Option<WriteMode>,
+    },
     #[serde(rename = "prograde_hold")]
     ProgradeHold { throttle: f64 },
     #[serde(rename = "retrograde_hold")]
@@ -181,6 +208,12 @@ pub enum TargetModeDesc {
         azimuth: f64,
         elevation: f64,
         throttle: f64,
+        /// 写入模式（[`WriteMode`]，WORKFLOW.md §5.7）：缺省 `target`（None）=
+        /// azimuth / elevation 为绝对目标值；`delta` = 二者均为增量量（激活写入
+        /// 处仰角钳 ±90°；方位角为罗盘量不钳，增量填 0 表达纯俯仰）。
+        /// 主标量集 = azimuth + elevation（throttle 恒绝对，§10 增量口径）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write: Option<WriteMode>,
     },
     #[serde(rename = "gravity_turn")]
     GravityTurn {
@@ -225,10 +258,14 @@ impl From<TargetModeDesc> for TargetMode {
     fn from(d: TargetModeDesc) -> Self {
         match d {
             TargetModeDesc::VerticalHold { throttle } => TargetMode::VerticalHold { throttle },
+            // write 字段（WORKFLOW.md §5.7）不参与 TargetMode 转换——增量解析在
+            // 图执行器激活写入处按 TargetController 当前值完成（graph::runtime），
+            // 线性 phases 解析兼容该键但语义仍按绝对目标（增量仅图编排定义）。
             TargetModeDesc::PitchTo {
                 pitch,
                 yaw,
                 throttle,
+                ..
             } => TargetMode::PitchTo {
                 pitch,
                 yaw,
@@ -241,6 +278,7 @@ impl From<TargetModeDesc> for TargetMode {
                 azimuth,
                 elevation,
                 throttle,
+                ..
             } => TargetMode::NoseTo {
                 azimuth,
                 elevation,
@@ -295,6 +333,12 @@ pub enum StepDesc {
     },
     #[serde(rename = "separate")]
     Separate { point: String },
+    /// 抛罩步骤（`payload_satbus` R-3.4，03 §2.5 冻结）：单元变体无参数、
+    /// **无 stage 绑定 = 全部罩瓣**（按 `is_fairing_shell && !detached` 全局
+    /// 解析），语义同图驱动 `ActionDrive::Jettison`；无罩瓣空操作；重复
+    /// 步骤天然幂等（已 detached 不再命中）。
+    #[serde(rename = "jettison")]
+    Jettison,
     #[serde(rename = "wait")]
     Wait { duration: f64 },
 }

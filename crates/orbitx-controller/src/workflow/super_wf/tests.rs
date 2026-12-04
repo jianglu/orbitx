@@ -227,3 +227,115 @@ fn empty_steps_panics() {
     let res = std::panic::catch_unwind(|| SuperWorkFlow::new(vec![], caps));
     assert!(res.is_err(), "空 steps 应 panic");
 }
+
+// ───────────── payload_satbus R-3.4：StepDesc::Jettison 线性分派 ─────────────
+
+/// 模块 + 双罩瓣 fixture（罩瓣径向 dock、度=1；标记置位）。
+fn asm_with_shells() -> Assembly {
+    let mut core = StageSpec::with_single_thruster(
+        "S1",
+        1000.0,
+        800.0,
+        1000.0,
+        300.0,
+        Vec3::new(0.0, -5.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        10.0,
+        1.9,
+        0.0,
+    );
+    core.docks = Some(vec![
+        DockPort::with_rot(
+            Vec3::new(1.9, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ),
+        DockPort::with_rot(
+            Vec3::new(-1.9, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ),
+    ]);
+    let mut f1 = StageSpec::with_single_thruster(
+        "F1",
+        300.0,
+        0.0,
+        0.0,
+        220.0,
+        Vec3::ZERO,
+        Vec3::new(0.0, 1.0, 0.0),
+        10.7,
+        1.9,
+        0.5,
+    );
+    f1.docks = Some(vec![DockPort::with_rot(
+        Vec3::new(-1.9, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    )]);
+    let mut f2 = StageSpec::with_single_thruster(
+        "F2",
+        300.0,
+        0.0,
+        0.0,
+        220.0,
+        Vec3::ZERO,
+        Vec3::new(0.0, 1.0, 0.0),
+        10.7,
+        1.9,
+        0.5,
+    );
+    f2.docks = Some(vec![DockPort::with_rot(
+        Vec3::new(1.9, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    )]);
+    let mut asm = Assembly::with_dock_links(
+        &[core, f1, f2],
+        StateVectors::default(),
+        &[(0, 0, 1, 0), (0, 1, 2, 0)],
+    );
+    asm.vessels[1].is_fairing_shell = true;
+    asm.vessels[2].is_fairing_shell = true;
+    asm
+}
+
+/// jettison 步：全抛双瓣 → 步骤推进；caps 重建后分离点消失。
+#[test]
+fn jettison_step_jettisons_all_and_advances() {
+    let mut asm = asm_with_shells();
+    let caps = ControlCapability::for_primary(&asm);
+    assert!(
+        caps.separation_points.iter().any(|p| p.id.starts_with("F1-sep")),
+        "前置：罩瓣分离点在 caps 中"
+    );
+    let steps = vec![StepDesc::Jettison, StepDesc::Wait { duration: 1.0 }];
+    let mut wf = SuperWorkFlow::new(steps, caps);
+    wf.tick(&mut asm, &orbitx_protocol::mem::Slice::default(), 0.05);
+    assert!(asm.vessels[1].detached, "F1 拆走");
+    assert!(asm.vessels[2].detached, "F2 拆走");
+    assert!(!asm.vessels[0].detached, "模块保留");
+    assert_eq!(wf.step_idx(), 1, "即时步骤推进到 Wait");
+    // caps 已重建：罩瓣分离点消失。
+    assert!(
+        !wf.caps_ref().separation_points.iter().any(|p| p.id.starts_with("F1-sep")),
+        "caps 须已重建（罩瓣分离点消失）"
+    );
+}
+
+/// 无罩瓣装配：jettison 步零操作（零事件、无 panic），步骤照常推进。
+#[test]
+fn jettison_step_no_shells_is_zero_op() {
+    // 三件套均无 is_fairing_shell 标记 → jettison 目标解析为空。
+    let mut asm = asm_docked();
+    let caps = ControlCapability::for_primary(&asm);
+    let steps = vec![StepDesc::Jettison, StepDesc::Wait { duration: 1.0 }];
+    let mut wf = SuperWorkFlow::new(steps, caps);
+    wf.tick(&mut asm, &orbitx_protocol::mem::Slice::default(), 0.05);
+    assert!(asm.take_pending_separations().is_empty(), "零分离事件");
+    assert!(
+        asm.vessels.iter().all(|v| !v.detached),
+        "无罩瓣装配零操作"
+    );
+    assert_eq!(wf.step_idx(), 1, "零操作步骤照常推进");
+}

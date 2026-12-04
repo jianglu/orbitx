@@ -73,6 +73,18 @@ message Slice {
   bool has_attitude_target = 57;
   // 爆炸事件队列（PLAN_2 结构解体；TTL 语义同 separated_events，消费端去重）。
   repeated ExplosionEvent explosion_events = 58;
+  // 级段激活事件 TTL 队列快照（payload_satbus R-6；TTL 语义同 separated_events：
+  // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。stage = 机制名（S 序号，
+  // 全链不变）。
+  repeated StageActivated stage_activated_events = 59;
+}
+
+// 单次级段激活事件（payload_satbus R-6，队列元素）：主节点首次迁移 Active。
+message StageActivated {
+  // 事件产生物理步的时间戳 [ms]（runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 激活的级名（机制名，S 序号；呈现层经 caps display_name 映射，不经本键）。
+  string stage = 2;
 }
 
 // 单次爆炸事件（PLAN_2 结构解体）：一级 destroyed + VFX 触发。
@@ -203,6 +215,17 @@ message StageTelem {
   uint32 vessel_index = 10;
   // 实际推力开度 0..1（thrusters level 逐拍采样，供尾焰等可视化）。
   double throttle = 11;
+  // 逐 vessel RCS 轴电平（payload_satbus R-7；带符号 bang-bang ∈ {−1,0,+1}，
+  // 真值 = 正负组 get_group_level 之差；符号约定表冻结于架构文档 §2.2：
+  // rot_x +1 → AttBankRight、rot_y +1 → AttPitchUp、rot_z +1 → AttYawRight、
+  // lin_x +1 → AttRight、lin_y +1 → AttUp、lin_z +1 → AttForward；Godot puff
+  // 镜像经 WB-15 对拍钉死）。proto3 缺省 0 = 无 RCS / 旧 runtime 未填。
+  double rcs_rot_x = 12;
+  double rcs_rot_y = 13;
+  double rcs_rot_z = 14;
+  double rcs_lin_x = 15;
+  double rcs_lin_y = 16;
+  double rcs_lin_z = 17;
 }
 
 message AttitudeTelem {

@@ -41,6 +41,11 @@ impl SuperWorkFlow {
         self.step_idx
     }
 
+    /// 测试/遥测用：当前 caps 只读引用（Separate/Jettison 命中后重建）。
+    pub fn caps_ref(&self) -> &ControlCapability {
+        &self.caps
+    }
+
     /// 分离后重建主 body caps（事件驱动，由本工作流在 `Separate` 步骤后自动调）。
     fn rebuild_caps(&mut self, asm: &Assembly) {
         self.caps = ControlCapability::for_primary(asm);
@@ -86,6 +91,16 @@ impl WorkFlow for SuperWorkFlow {
                     base.separate(&point);
                     advance = true;
                     need_rebuild = true;
+                }
+                StepDesc::Jettison => {
+                    // 抛罩（payload_satbus R-3.4）：无 stage 绑定 = 全部罩瓣
+                    // （separation::jettison_all 全局标记解析）；无罩瓣空操作。
+                    // 直取 &mut Assembly（不经 base——jettison 不走 caps 点表），
+                    // 先释放 base 的借用；caps 重建以命中为条件（空操作无需）。
+                    drop(base);
+                    let hit = crate::separation::jettison_all(asm);
+                    advance = true;
+                    need_rebuild = !hit.is_empty();
                 }
                 StepDesc::Wait { duration } => {
                     // 等待期间不命令执行器；累计时间到则推进。

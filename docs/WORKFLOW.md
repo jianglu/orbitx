@@ -12,6 +12,8 @@
 
 **现状**：P4.1 已有线性 `[[phases]]` / `[[steps]]` 运行时。目标是图 IR →（校验）→ 运行时 WorkFlow；线性 TOML 可视为图的退化编译产物或过渡格式，细节在排期中收敛。
 
+**修订记录（payload_satbus，2026-12-04，v1.1）**：功能口教义修订——v13「功能口不接驱动 / 口位预留」（§3 口表、§6、§9.3 三处成文）修订为「**只接抛罩驱动 `jettison`**」（payload_satbus R-3，契约权威 = `sim-rocket/docs/collab/payload_satbus/03_架构技术文档.md` §2.5/§4.2）；§9.3 drive 载荷表增 function 口 `action = "jettison"`；§9.6 线性 steps 增 jettison step；§9.5 once 型补 jettison 命中锁存；同拍混用写序注记补 Jettison。
+
 ---
 
 ## 1. 目标与边界
@@ -55,7 +57,7 @@
 |----|----------|------------|-----|
 | **飞控口** | 恒露出（v13 两 kind 统一：seed 前缀 = wf_target 快照，mode 驱动可挂无执行器级，投影不因 kind 收窄） | `TargetMode` 引导与 `throttle` / `tvc` / `rcs` 直驱**均合法**（v13 口域统一，与 kind 无关；油门在 TargetMode 参数内或由直驱写） | 有 |
 | **分离口** | ≥1 分离器 | 仅分离器驱动 + **激活**驱动 | 有 |
-| **功能口** | ≥1 功能件（伞/腿/板等） | 功能驱动 | 口位预留；caps 就绪后启用 |
+| **功能口** | ≥1 未抛罩瓣级（v1.1 payload_satbus：`stage_ports_from_assembly` 按 `is_fairing_shell && !detached` 投影——装配含未抛罩瓣 → 所有级露出；无罩瓣装配维持不露，v13 零回归） | **只接 `jettison` 抛罩驱动**（v1.1 修订，2026-12-04：v1「口位预留不接驱动」撤销；其余驱动含 TargetMode 一律拒绝） | v1.1 启用 |
 
 规则：
 
@@ -227,6 +229,46 @@ DLC 场景简化——prefix 槽作废，suffix 槽仅用于 DLC 叠加文件末
 
 **④ 燃料门单调锁存切油（F13）**：速度门切油存在**复燃**风险——滑行减速后速度条件翻转回真 → 复燃 → 燃尽超速（初中实测 +1,339 m/s）；切油类编排改用**燃料门单调锁存**（`stage_fuel_pct` lte 不可逆穿越——燃料单调递减，条件一次满足后恒真，天然锁存）。
 
+### 5.7 驱动器写入模式（`write`：目标值 / 增量值，2026-12 设计文档 §10 定稿）
+
+> 任务单派发注记：本节注记原定落 §5.5——§5.5 为 Halt 停机原语专节，驱动写入语义与
+> Halt 无关，故独立成 §5.7（§5 语义区，紧随 §5.6 实战注记），字段登记随 §9.3。
+
+驱动节点数据可选字段 **`write`**（`target | delta`，snake_case；serde 缺省 = `target`）：
+驱动激活写入的两模式切换——**`target`（缺省）= 绝对目标值**（现状语义，每次激活写同
+值，幂等）；**`delta` = 相对增量**（激活时刻当前值 ± Δ）。旧 wf 无字段零迁移零回归，
+schema 维持 1；纯参数语义，**不新增驱动类型**（`E_DRIVE_KIND` 白名单口径不变）。
+
+**字段载体（同构增字段，键名必须用 `write`——`mode` 已被 TargetModeDesc serde tag
+占用）**：`mode = "nose_to"` / `mode = "pitch_to"` 引导变体 + `action = "throttle"`
+直驱三处（§9.3）。其余 TargetMode 变体无值输入项 / 动态路径引导（设计文档 §10.1 白名
+单：gravity_turn 明示除外、vertical_hold / prograde_hold / retrograde_hold 不涉及），
+**不带此字段**（TOML 中出现将被 serde 忽略）。
+
+**主标量集（delta 只作用于该集，其余字段恒绝对）**：nose_to = `azimuth` + `elevation`
+（方位增量填 0 表达纯俯仰）；pitch_to = `pitch`；throttle 直驱 = `level`。引导内
+`throttle` / `yaw` 恒绝对。
+
+**循环语义**：`delta` 基准 = **激活时刻** `TargetController::mode()` 上次激活写入的
+目标值——延时循环（§5.1，`delay(count=N)`）每次激活下游增量驱动**累加一次 Δ**
+（「每 x 时间增 / 减 y」一个节点对表达，替代 N 层梯）。异型模式（当前模式无对应标量）
+基准回退 0（pitch_to 竖直 = 0 / nose_to 北向水平 = 0），不跨模式借值；油门增量写入
+回写 `TargetController` 模式标量（口径闭环：本次激活写入值 = 下次激活基准）。
+
+**钳制归属（物理权威在 orbitx）**：delta 写入 = `clamp(激活时刻当前值 ± Δ)` 在
+**orbitx-controller 驱动激活写入处**（图执行器 `exec_drive` delta 分支）执行——俯仰 /
+仰角钳 ±90°、油门钳 0~1；方位角为罗盘量不钳（回绕语义随三角链）。累计上限不设（仅物
+理钳制，§10.7 定稿默认）；运行时微调链不变、不叠加。Godot UI 层不做值钳制（仅边界提
+示）；同段混挂绝对引导会每拍重置增量基准（与 nose_to 绝对重写同理），增量律应在独立
+段（activate 交棒后）编排。
+
+**校验口径**：图 validate 的 `throttle` `level` ∈ [0,1] 校验对 `write = "delta"`
+**放行**（增量量可负 / 可越界，绝对值在写入处钳 [0,1]）；`target`（含缺省）保持
+[0,1]。线性 `[[phases]]`（TargetWorkFlow）解析兼容 `write` 键但语义仍按绝对目标
+（增量仅图编排定义）；basic / super 组别可见性限定归编辑器校验（Godot 侧
+`E_DRIVE_KIND` 镜像，引擎不按 kind 收窄——v13 口域统一）。round-trip 保真：`write`
+键随节点数据落盘 / 加载往返保真；无 `write` 的旧文件落盘零新增键（serde skip）。
+
 ---
 
 ## 6. Target vs Super
@@ -235,14 +277,14 @@ DLC 场景简化——prefix 槽作废，suffix 槽仅用于 DLC 叠加文件末
 |--|------------------------|----------------------|
 | 飞控口驱动 | `TargetMode` 与 `throttle` / `tvc` / `rcs` 均合法（v13 口域统一） | 同左 |
 | 分离口 | 分离器 + 激活 | 同左 |
-| 功能口 | 预留 | 预留 |
+| 功能口 | 只接抛罩驱动 `jettison`（v1.1，2026-12-04——v1「预留」撤销） | 同左 |
 | 飞控口条件个数 | 不限（2026-11-15 修订：撤销 v13「≤1」静态校验——条件每拍只走一支，子树累加计数把嵌套分段引导误判为并发；同拍多引导按下方写序语义执行并运行时告警） | 同左 |
 | 姿控计算 | `TargetController` 内置 | 用户拼 Base 单元；v1 开环跑通 |
 
 `TargetMode`：`vertical_hold` / `pitch_to` / `nose_to`（罗盘机头指向：`azimuth` 方位 0=北顺时针、`elevation` 仰角；参数同现行 CONTROLLER / CONFIG_TOML）/ `prograde_hold` / `retrograde_hold` / `gravity_turn`。  
 多 TargetMode 叶同时激活：**不拦截**——`set_mode` 互覆，同拍仅**遍历序最后者生效**（先 visit 叶当拍被覆盖，为死代码）；运行时对同拍多次引导发令打 WARN。同类型节点同色（见下）。
 
-**同拍混用写序注记（v13；2026-11-15 去规则化修订）**：TargetMode 引导（`target.tick` 内嵌油门写入）与 `throttle` 直驱同拍作用于同一执行器组时，**后执行者胜出**（图遍历序决定，行为确定但不作为编排契约）。同拍多引导发令由运行时打 WARN（人话提示「仅最后一个生效」）；编辑器侧软提示属交互层职责，不做静态拒绝。TVC/RCS 直驱与 TargetMode 姿态回路同拍叠加属开环偏置，语义同 Super 档现行行为。
+**同拍混用写序注记（v13；2026-11-15 去规则化修订）**：TargetMode 引导（`target.tick` 内嵌油门写入）与 `throttle` 直驱同拍作用于同一执行器组时，**后执行者胜出**（图遍历序决定，行为确定但不作为编排契约）。同拍多引导发令由运行时打 WARN（人话提示「仅最后一个生效」）；编辑器侧软提示属交互层职责，不做静态拒绝。TVC/RCS 直驱与 TargetMode 姿态回路同拍叠加属开环偏置，语义同 Super 档现行行为。**Jettison 同拍写序（v1.1 补记）**：抛罩为一次性结构操作（非连续执行器写入），与引导/直驱同拍无电平覆盖关系；命中（拆走 ≥1 瓣）后锁存本叶不再执行，且重建 caps（罩瓣分离点消失）——同拍在其后执行的驱动按重建后 caps 解析组 id。KillRot 直驱轴注册表按「控制 tick → take_rcs_written → killrot tick」冻结顺序消费（CONTROLLER.md §KillRot）。
 
 ---
 
@@ -532,11 +574,11 @@ Target 基础文件自身 Halt 出边 = 0 不变；合成产物 IR 携带合成�
 
 | 文件 `kind` | 口域 | `drive` 字段 |
 |-------------|------|----------------|
-| `target` / `super` | `flight` | `mode` = TargetMode 名 + 该模式参数（同现行 phases）**或** `action` ∈ `throttle`\|`tvc`\|`rcs` + 对应字段（同现行 steps）；两类不可混写在同一节点 |
+| `target` / `super` | `flight` | `mode` = TargetMode 名 + 该模式参数（同现行 phases）**或** `action` ∈ `throttle`\|`tvc`\|`rcs` + 对应字段（同现行 steps）；两类不可混写在同一节点。可选 `write` = `target`\|`delta`（serde 缺省 `target`）：驱动写入模式，仅 `nose_to` / `pitch_to` 引导与 `throttle` 直驱三处载体合法（其余变体上的 `write` 键被 serde 忽略）——两模式语义 / 主标量集 / 钳制归属见 §5.7 |
 | `target` / `super` | `sep` | `action = "separate"`, `point` = 分离点 id |
-| 任一 | `function` | v1 禁止出现；口预留 |
+| 任一 | `function` | `action = "jettison"`，**无附加字段**（无 group/point/level/write；v1.1 payload_satbus，2026-12-04）。目标 = 装配内全部 `is_fairing_shell && !detached` 级（按标记全局解析，挂任意级段皆全抛）；无罩瓣空操作；幂等 once（命中才锁存 `once_spent` + caps 重建）。其余驱动（含 TargetMode / throttle / tvc / rcs / separate）在功能口一律拒绝（`check_drive_domain`，文案「功能口只接受「抛罩」驱动器」） |
 
-数值校验与 kind 无关：`throttle` 的 `level` 须在 [0,1]；`tvc` 的 pitch/yaw 限幅同执行器。
+数值校验与 kind 无关：`throttle` 的 `level` 须在 [0,1]（**`write = "delta"` 放行**——增量量可负，绝对值在驱动激活写入处钳 [0,1]，§5.7）；`tvc` 的 pitch/yaw 限幅同执行器。
 
 Godot 侧镜像校验（`simrocket_native` `WorkflowCanvas.validate_toml`，编辑器保存/加载链）已对齐本节口径（2026-11-17 修复⑥）：`check_drive` 同样只按端口域判定（kind 参数退役），`E_TARGET_ACTION` / `E_SUPER_MODE` / `E_TARGET_CONDITION`（≤1，随 orbitx 3dc6527 撤销）退役；悬空驱动（mode/action 皆空）报 `E_DRIVE`。能力**供给**收窄（级别 → Controller 固定映射）仍归编辑器，与合法性校验分属两层。
 
@@ -549,6 +591,26 @@ type = "drive"
 action = "throttle"
 group = "Core"
 level = 1.0
+```
+
+增量律示例（§5.7 / 设计文档 §10.5 爬升律——「每 5 秒仰角减 2°」一个节点对，
+nose_to 主标量集 = azimuth + elevation，方位增量 0 = 纯俯仰）：
+
+```toml
+[[nodes]]
+id = "dly"
+type = "delay"
+count = 20
+interval_s = 5.0
+
+[[nodes]]
+id = "climb"
+type = "drive"
+mode = "nose_to"
+azimuth = 0.0
+elevation = -0.0349066   # −2° [rad]（编辑器按度填写，落盘换 rad）
+throttle = 1.0
+write = "delta"
 ```
 
 ### 9.4 边
@@ -565,12 +627,13 @@ to_port = "in"         # 可省略；预留
 
 ### 9.5 运行时状态（不进 TOML）
 
-调度器内存态：每 `main` 的 `IDLE|ACTIVE|INVALID`；每 `delay` 的累加器与已触发次数；每 `drive(separate)` / `activate` 的「本 ACTIVE 周期是否已用尽」。进入 ACTIVE 时重置该主子树内延时与一次有效标记。
+调度器内存态：每 `main` 的 `IDLE|ACTIVE|INVALID`；每 `delay` 的累加器与已触发次数；每 `drive(separate)` / `drive(jettison, 命中才锁存)` / `activate` 的「本 ACTIVE 周期是否已用尽」。进入 ACTIVE 时重置该主子树内延时与一次有效标记。
 
 ### 9.6 与线性格式
 
 - **新文件**：只写图 IR（本节）。
 - **旧 `[[phases]]` / `[[steps]]`**：继续可被现行解析器加载，直至 W1+ 迁移完成；不与图 IR 混在同一文件。
+- **线性 `[[steps]]` 新增 `jettison`（v1.1 payload_satbus，2026-12-04）**：`[[steps]]` 内 `action = "jettison"`，`StepDesc::Jettison` 单元变体、无参数、**无 stage 绑定 = 全部罩瓣**（`separation::jettison_all` 全局标记解析；无罩瓣空操作、重复天然幂等），语义同图驱动；步骤执行后命中则重建 caps（与 `separate` 同判）。schema 见 [`CONFIG_TOML.md`](CONFIG_TOML.md) steps 表（INS-OR 批次同步）。
 - 不要求 Godot 再导出线性格式；若需兼容 cli 旧路径，可由工具图→线性单向编译（非产品主路径）。
 
 字段表权威在本文；[`CONFIG_TOML.md`](CONFIG_TOML.md) 控制工作流节保留现行线性说明并链到本节。实现时 `orbitx-controller` 增加 `graph` 模块解析本 IR。

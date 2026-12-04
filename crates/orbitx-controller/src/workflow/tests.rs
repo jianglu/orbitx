@@ -134,6 +134,7 @@ fn target_mode_desc_to_mode_round_trip() {
         pitch: 0.1,
         yaw: -0.05,
         throttle: 0.8,
+        write: None,
     };
     let m: TargetMode = d.into();
     assert!(

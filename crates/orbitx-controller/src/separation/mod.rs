@@ -55,5 +55,54 @@ pub fn perform_separate(
     }
 }
 
+/// 抛罩：装配内全部罩瓣级一次全抛（`payload_satbus` R-3，OC↔OR 冻结接口 #3）。
+///
+/// **目标解析（冻结）**：按 `is_fairing_shell && !detached` **全局**标记解析（非按
+/// 挂载级局部解析）——挂任意级段触发皆全抛。逐瓣经其唯一 dock 口
+/// `Assembly::undock`（罩瓣 dock_degree == 1 由投影构造保证，R-4.2），分离速度读
+/// 该瓣 `separation_impulse`；分离物理（质量比 + ω×r 牵连 + 翻滚扰动 +
+/// `pending_separations` 事件）全部复用现成 `undock` 链。
+///
+/// 无罩瓣 → 返回空 Vec（零操作零错误）；重复触发 → 已 detached 不再命中
+/// （天然幂等）；图驱动层另有 `once_spent` 锁存（graph/runtime）。拆走下标
+/// 逐瓣累积返回（空 = 空操作）。
+pub fn jettison_all(asm: &mut Assembly) -> Vec<usize> {
+    // 先收集目标（不可变扫描），再逐瓣 undock（可变）——避免借用冲突。
+    // 口 = 该瓣唯一已连接 dock（度=1 构造保证；防御性跳过多口/零口异常瓣）。
+    let targets: Vec<(u64, usize, f64)> = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && !v.detached)
+        .filter_map(|v| {
+            let connected: Vec<usize> = v
+                .docks
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.connected_to.is_some())
+                .map(|(pi, _)| pi)
+                .collect();
+            // 冻结语义：经「唯一 dock 口」undock；异常形态（多连接口）取首个
+            // 已连接口并 WARN——罩瓣投影构造下不发生。
+            if connected.len() > 1 {
+                tracing::warn!(
+                    "罩瓣 vessel `{}`（id={}）存在 {} 个已连接 dock，非度=1 构造；取首口抛离",
+                    v.name,
+                    v.id,
+                    connected.len()
+                );
+            }
+            connected
+                .first()
+                .map(|&port| (v.id, port, v.separation_impulse))
+        })
+        .collect();
+
+    let mut jettisoned = Vec::new();
+    for (id, port, sep) in targets {
+        jettisoned.extend(asm.undock(id, port, sep));
+    }
+    jettisoned
+}
+
 #[cfg(test)]
 mod tests;

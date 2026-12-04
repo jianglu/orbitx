@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::workflow::{SchemaError, TargetModeDesc, WorkFlowKind};
 
 pub use crate::workflow::pred::{PredOp, PredTerm};
+/// 驱动写入模式（WORKFLOW.md §5.7）。定义在父模块（[`TargetModeDesc`] 宿主，
+/// 线性 phases 与图 drive 两处载体共用），此处再导出供图侧（`DriveSpec` /
+/// validate / runtime）与用例统一经 `graph::WriteMode` 引用。
+pub use crate::workflow::WriteMode;
 
 /// 主节点三态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +142,12 @@ pub enum ActionDrive {
     Throttle {
         group: String,
         level: f64,
+        /// 写入模式（[`WriteMode`]，WORKFLOW.md §5.7）：缺省 `target`（None）=
+        /// level 为绝对油门（validate 保持 [0,1]）；`delta` = level 为增量量
+        /// （可负，validate 放行），激活写入时按 TargetController 当前目标油门
+        /// ± Δ 后钳 [0,1]（`runtime::exec_drive`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write: Option<WriteMode>,
     },
     Tvc {
         group: String,
@@ -152,6 +162,11 @@ pub enum ActionDrive {
     Separate {
         point: String,
     },
+    /// 抛罩驱动（`payload_satbus` R-3，03 §2.5 冻结）：单元变体无附加字段
+    /// （无 group/point/level）。目标 = 装配内全部 `is_fairing_shell && !detached`
+    /// 级（全局解析）；无罩瓣空操作；幂等（执行层 `once_spent` 锁存 + 已
+    /// detached 不再命中）。经 `separation::jettison_all` 执行。
+    Jettison,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,8 +285,12 @@ fn validate_inner(
             }
         }
         if let NodeBody::Drive { spec } = &n.body {
-            if let DriveSpec::Action(ActionDrive::Throttle { level, .. }) = spec {
-                if !(0.0..=1.0).contains(level) {
+            if let DriveSpec::Action(ActionDrive::Throttle { level, write, .. }) = spec {
+                // write=delta（WORKFLOW.md §5.7）：level 为增量量——可负、可越
+                // [0,1]，校验放行；绝对值在驱动激活写入处按 TargetController 当前
+                // 目标油门 ± Δ 后钳 [0,1]（runtime::exec_drive）。target（含缺省
+                // = None）保持绝对值口径 [0,1]。
+                if !matches!(write, Some(WriteMode::Delta)) && !(0.0..=1.0).contains(level) {
                     return Err(SchemaError::Validate(format!(
                         "驱动 {} throttle level 须在 [0,1]",
                         n.id
@@ -362,9 +381,11 @@ fn validate_inner(
                     )));
                 }
             }
-            if dom == PortDomain::Function {
-                return Err(SchemaError::Validate("功能口 v1 预留，不可接线".into()));
-            }
+            // 功能口 v1.1（payload_satbus R-3.3）：v1 的「预留，不可接线」整图
+            // 禁令撤销——可接线性改由 `stage_ports_from_assembly` 按罩瓣能力
+            // 投影决定（装配含未抛罩瓣 → 全级 function:true；无罩瓣装配维持
+            // 全 false = v13 现状零回归），驱动合法性由 `check_drive_domain`
+            // 按「function 只接抛罩」校验。
             for child in children {
                 assign_domain(&mut domain, child, dom, &by_id)?;
                 walk_domain(child, dom, &by_id, &outs, &mut domain)?;
@@ -824,14 +845,19 @@ fn walk_domain<'a>(
     Ok(())
 }
 
-/// 口域统一（v13）：驱动合法性只由**端口域**决定，与工作流 kind 解耦——
-/// 飞控口下 TargetMode 引导与 Base 直驱（throttle/tvc/rcs）均合法（图执行器
-/// `exec_drive` 本就双语义统一）；分离器仍限 sep 口；功能口 v1 不接驱动。
+/// 口域统一（v13 → v1.1 修订，payload_satbus R-3.3）：驱动合法性只由**端口域**
+/// 决定，与工作流 kind 解耦——飞控口下 TargetMode 引导与 Base 直驱
+/// （throttle/tvc/rcs）均合法（图执行器 `exec_drive` 本就双语义统一）；
+/// 分离器仍限 sep 口；**功能口 v1.1：只接抛罩驱动（payload_satbus 起用）**——
+/// `ActionDrive::Jettison` 之外的驱动（含 TargetMode 与其他直驱）维持拒绝。
 /// 同拍混用两类驱动的写序注记见 WORKFLOW.md §图 IR。
 fn check_drive_domain(dom: PortDomain, spec: &DriveSpec, id: &str) -> Result<(), SchemaError> {
     let bad = |msg: String| Err(SchemaError::Validate(msg));
     match dom {
-        PortDomain::Function => bad(format!("功能口 v1 不接驱动 {id}")),
+        PortDomain::Function => match spec {
+            DriveSpec::Action(ActionDrive::Jettison) => Ok(()),
+            _ => bad(format!("功能口只接受「抛罩」驱动器 {id}")),
+        },
         PortDomain::Sep => match spec {
             DriveSpec::Action(ActionDrive::Separate { .. }) => Ok(()),
             _ => bad(format!("分离口只能挂分离器驱动 {id}")),
@@ -839,6 +865,9 @@ fn check_drive_domain(dom: PortDomain, spec: &DriveSpec, id: &str) -> Result<(),
         PortDomain::Flight => match spec {
             DriveSpec::Action(ActionDrive::Separate { .. }) => {
                 bad(format!("飞控口不能挂分离器驱动 {id}"))
+            }
+            DriveSpec::Action(ActionDrive::Jettison) => {
+                bad(format!("抛罩驱动器请挂级段功能口 {id}"))
             }
             _ => Ok(()),
         },
@@ -848,9 +877,19 @@ fn check_drive_domain(dom: PortDomain, spec: &DriveSpec, id: &str) -> Result<(),
 /// 由装配投影各级能力口。flight 口两 kind 恒露出（v13 口域统一：seed 前缀
 /// = wf_target 快照原样复制，mode 驱动可能挂在无执行器级——投影不得因 kind
 /// 收窄，否则 seeded wf_super 发射时误报「未露出 flight 口」）。
+///
+/// **function 口 v1.1（payload_satbus R-3.1，03 §4.2 冻结）**：从硬编码 false
+/// 改为按罩瓣能力投影——装配含未抛罩瓣（`is_fairing_shell && !detached`）时
+/// **所有级** function:true（R-3.1「挂任意级段皆触发全抛」的口面表达）；
+/// 无罩瓣装配维持全 false（v13 现状零回归，风险 R8 缓解）。Jettison 目标本就
+/// 全局按标记解析，与挂载级无关。
 pub fn stage_ports_from_assembly(asm: &orbitx_vessel::Assembly) -> HashMap<String, StagePorts> {
     use crate::capability::ControlCapability;
     let caps = ControlCapability::for_primary(asm);
+    let has_jettisonable_shells = asm
+        .vessels
+        .iter()
+        .any(|v| v.is_fairing_shell && !v.detached);
     let mut map = HashMap::new();
     for v in &asm.vessels {
         let sep = caps
@@ -862,7 +901,7 @@ pub fn stage_ports_from_assembly(asm: &orbitx_vessel::Assembly) -> HashMap<Strin
             StagePorts {
                 flight: true,
                 sep,
-                function: false,
+                function: has_jettisonable_shells,
             },
         );
     }

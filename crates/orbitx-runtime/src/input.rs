@@ -13,6 +13,11 @@ pub enum InputCmd {
         roll: f64,
     },
     Separate,
+    /// 抛罩（`payload_satbus` R-3，03 §2.5 冻结）：装配内全部罩瓣级一次全抛
+    /// （按 `is_fairing_shell && !detached` 全局解析；无罩瓣空操作）。Godot
+    /// 激活序列补抛 / 手动兜底命令链。**枚举落点归 INS-OC**（03 §3.2 R-3 划界：
+    /// OC 只加枚举/proto；session `apply_input` 接线臂归 INS-OR）。
+    Jettison,
     SetGravityTurn {
         enabled: bool,
     },

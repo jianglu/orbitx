@@ -7,13 +7,13 @@ use orbitx_vessel::{Assembly, RotAxis};
 
 use crate::base::{BaseController, Controller};
 use crate::capability::ControlCapability;
-use crate::target::TargetController;
+use crate::target::{TargetController, TargetMode};
 use crate::workflow::graph::{
     stage_ports_from_assembly, ActionDrive, Combine, DriveSpec, GraphIr, MainState, NodeBody,
-    PortDomain,
+    PortDomain, WriteMode,
 };
 use crate::workflow::pred::{eval_term, PredTerm};
-use crate::workflow::{HaltAction, SchemaError, WorkFlow};
+use crate::workflow::{HaltAction, SchemaError, TargetModeDesc, WorkFlow};
 
 pub struct GraphWorkFlow {
     ir: GraphIr,
@@ -43,6 +43,19 @@ pub struct GraphWorkFlow {
     /// 按执行序最后写入者胜出（= 真实执行器的写入序）。停机/分离/reset 归零。
     /// 命名避开 trait 方法 `throttle_cmd()`，防读代码时混淆。
     last_throttle: f64,
+    /// 本拍 RCS 直驱写轴注册表（`payload_satbus` R-8，KillRot 优先级 3）：
+    /// `exec_drive` RCS 分支写入时登记 `(vessel_index, axis)`；tick 起点清空
+    /// （=「本拍」语义），宿主每拍经 [`GraphWorkFlow::take_rcs_written`] 取走
+    /// 传 KillRot（OC↔OR 冻结接口 #3；冻结顺序：控制 tick → take → killrot）。
+    rcs_written: Vec<(usize, RotAxis)>,
+    /// 级段激活事件队列（`payload_satbus` R-6，03 §4.5）：`set_active` 首次
+    /// 迁移 Active 时记录 `(级名, 激活 step_index)`；宿主每拍经
+    /// [`GraphWorkFlow::take_activated_events`] 取走 → TTL 队列 → slice
+    /// `stage_activated_events`（镜像 separation_queue 模式，OC↔OR 冻结接口 #3）。
+    /// once_spent（Activate 节点）+ set_active 早退双保险保证同一激活不重复发射。
+    activated_events: Vec<(String, u64)>,
+    /// 最近一片切片的 step_index（激活事件时间戳随行；无切片前为 0）。
+    last_step_index: u64,
 }
 
 impl GraphWorkFlow {
@@ -115,6 +128,9 @@ impl GraphWorkFlow {
             halt_latch: None,
             target_mode_sets: 0,
             last_throttle: 0.0,
+            rcs_written: Vec::new(),
+            activated_events: Vec::new(),
+            last_step_index: 0,
         }
     }
 
@@ -134,6 +150,27 @@ impl GraphWorkFlow {
 
     pub fn ignite_spent(&self) -> bool {
         self.ignite_spent
+    }
+
+    /// 测试/遥测用：当前 caps 只读引用（执行中由 Jettison/Separate 命中重建）。
+    pub fn caps_ref(&self) -> &ControlCapability {
+        &self.caps
+    }
+
+    /// 本拍 RCS 直驱写轴注册表（OC↔OR **冻结接口 #3**，`payload_satbus` R-8）：
+    /// 返回本拍 `exec_drive` RCS 分支登记的全部 `(vessel_index, axis)`，取走即
+    /// 清空。宿主在控制 tick 之后、killrot tick 之前调用（冻结顺序 03 §8.2-R7）；
+    /// tick 起点亦清空（=「本拍」语义双保险）。
+    pub fn take_rcs_written(&mut self) -> Vec<(usize, RotAxis)> {
+        std::mem::take(&mut self.rcs_written)
+    }
+
+    /// 级段激活事件队列（OC↔OR **冻结接口 #3**，`payload_satbus` R-6）：返回
+    /// `(级名, 激活 step_index)` 全量并取走即清空；宿主每拍调用 → TTL 队列 →
+    /// slice `stage_activated_events`（`born_t_ms` 由宿主权威派生，消费端按
+    /// `(born_t_ms, stage)` 去重——镜像 separation_queue 语义）。
+    pub fn take_activated_events(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.activated_events)
     }
 
     /// 测试用：直接改主节点状态。进入 ACTIVE 时重置子树。
@@ -166,6 +203,16 @@ impl GraphWorkFlow {
             return;
         }
         self.main_state.insert(id.to_string(), MainState::Active);
+        // 级段激活事件（payload_satbus R-6，03 §4.5）：主节点**首次**迁移到
+        // Active 的分支记录 `(级名, step_index)`；早退（已 Active）+ Activate
+        // 节点 once_spent 双保险保证同一激活不重复发射。born_t_ms 由宿主
+        // （orbitx-runtime）在 take 时按其时钟权威派生。
+        if let Some(crate::workflow::graph::NodeBody::Main { stage }) =
+            self.ir.nodes.get(self.index.get(id).copied().unwrap_or(usize::MAX))
+                .map(|n| n.body.clone())
+        {
+            self.activated_events.push((stage, self.last_step_index));
+        }
         self.reset_subtree(id);
     }
 
@@ -256,6 +303,8 @@ impl GraphWorkFlow {
         self.cond_time.clear();
         self.fires.clear();
         self.halt_latch = None;
+        self.rcs_written.clear();
+        self.activated_events.clear();
         self.target =
             TargetController::new(crate::target::TargetMode::VerticalHold { throttle: 0.0 });
         self.last_throttle = 0.0;
@@ -306,6 +355,9 @@ impl WorkFlow for GraphWorkFlow {
 
     fn tick(&mut self, asm: &mut Assembly, slice: &Slice, dt: f64) {
         self.target_mode_sets = 0;
+        // 本拍注册表（RCS 直驱写轴）重建；激活事件时间戳随行当前切片步号。
+        self.rcs_written.clear();
+        self.last_step_index = slice.step_index;
         let active: Vec<String> = self
             .main_state
             .iter()
@@ -414,16 +466,27 @@ impl GraphWorkFlow {
             }
             NodeBody::Drive { spec } => {
                 let sep = matches!(spec, DriveSpec::Action(ActionDrive::Separate { .. }));
-                if sep && self.once_spent.contains(id) {
+                let jett = matches!(spec, DriveSpec::Action(ActionDrive::Jettison));
+                // once 型驱动锁存（Separate 恒锁存；Jettison 命中才锁存——
+                // 见下方插入点）。锁存后本叶不再执行（幂等）。
+                if (sep || jett) && self.once_spent.contains(id) {
                     return;
                 }
-                self.exec_drive(asm, id, &spec, dt, owner);
+                let hit = self.exec_drive(asm, id, &spec, dt, owner);
                 *self.fires.entry(id.to_string()).or_insert(0) += 1;
                 if sep {
                     self.once_spent.insert(id.to_string());
                     self.caps = ControlCapability::for_primary(asm);
                     // 分离后焦点船换了，旧锁存值属于已抛掉的舱段——归零。
                     self.last_throttle = 0.0;
+                } else if jett && !hit.is_empty() {
+                    // 抛罩（payload_satbus R-3，03 §4.2）：照抄 Separate 的
+                    // once_spent 锁存 + caps 重建——但**命中才锁存**（拆走至少
+                    // 一瓣）；未命中（无罩瓣 / 已全抛）每拍零操作重入（空操作
+                    // 语义冻结，不做无谓锁存）。焦点船不换（keep 侧恒含
+                    // active），last_throttle 不归零。
+                    self.once_spent.insert(id.to_string());
+                    self.caps = ControlCapability::for_primary(asm);
                 }
             }
             NodeBody::Activate { invalidate_current } => {
@@ -494,6 +557,9 @@ impl GraphWorkFlow {
         }
     }
 
+    /// 直驱执行。返回值 = 本拍抛罩拆走的 vessel 下标（仅 [`ActionDrive::Jettison`]
+    /// 分支非空；其余驱动恒空 `Vec`）——visit 层据「命中」决定 Jettison 的
+    /// `once_spent` 锁存与 caps 重建（03 §4.2：命中才锁存，未命中零操作重入）。
     fn exec_drive(
         &mut self,
         asm: &mut Assembly,
@@ -501,7 +567,7 @@ impl GraphWorkFlow {
         spec: &DriveSpec,
         dt: f64,
         owner: &str,
-    ) {
+    ) -> Vec<usize> {
         match spec {
             DriveSpec::Target(mode) => {
                 // 同拍多引导（去规则化后的运行时可观察性）：set_mode 互覆、
@@ -513,7 +579,7 @@ impl GraphWorkFlow {
                         "飞控口同拍激活了多个引导模式（主节点 {owner}，叶 {id} 起）：仅最后一个生效（图遍历序），请检查是否误并挂引导叶"
                     );
                 }
-                let m = mode.to_mode();
+                let m = resolve_target_write(self.target.mode(), mode);
                 // HUD 回显口径：引导油门同样计入锁存位（TargetController.tick 内会真写执行器）。
                 self.last_throttle = m.throttle();
                 self.target.set_mode(m);
@@ -521,30 +587,66 @@ impl GraphWorkFlow {
                 let target = &mut self.target;
                 let mut base = BaseController::new(asm, caps);
                 target.tick(&mut base, dt);
+                Vec::new()
             }
-            DriveSpec::Action(ActionDrive::Throttle { group, level }) => {
+            DriveSpec::Action(ActionDrive::Throttle { group, level, write }) => {
+                // write=delta（WORKFLOW.md §5.7）：level 为增量量（validate 放行负值
+                // / 越 [0,1]）——基准 = TargetController 当前目标油门（`mode()`
+                // 上次激活写入值），± Δ 后钳 [0,1]。写入结果回写 TargetController
+                // 模式标量（口径闭环：本次激活写入值 = 下次激活基准，延时循环
+                // delay(count=N) 逐次累加）；不经 target.tick（无引导姿态输出，
+                // HUD 目标判定 target_mode_sets 不变），回显仍走本分支锁存。
+                let lvl = if matches!(write, Some(WriteMode::Delta)) {
+                    let v = (self.target.mode().throttle() + level).clamp(0.0, 1.0);
+                    self.target.set_mode(self.target.mode().with_throttle(v));
+                    v
+                } else {
+                    // 直驱只写执行器、不碰 target——回显必须在此单独锁存（本 bug 根因）。
+                    *level
+                };
                 let mut base = BaseController::new(asm, &self.caps);
-                base.set_group_throttle(group, *level);
-                // 直驱只写执行器、不碰 target——回显必须在此单独锁存（本 bug 根因）。
-                self.last_throttle = *level;
+                base.set_group_throttle(group, lvl);
+                // 直驱回显（delta / target 两口径同锁存）。
+                self.last_throttle = lvl;
+                Vec::new()
             }
             DriveSpec::Action(ActionDrive::Tvc { group, pitch, yaw }) => {
                 let mut base = BaseController::new(asm, &self.caps);
                 base.apply_tvc(group, *pitch, *yaw, dt);
+                Vec::new()
             }
             DriveSpec::Action(ActionDrive::Rcs { group, axis, level }) => {
                 let ax = match axis.as_str() {
                     "pitch" => RotAxis::Pitch,
                     "yaw" => RotAxis::Yaw,
                     "bank" => RotAxis::Bank,
-                    _ => return,
+                    _ => return Vec::new(),
                 };
+                // 直驱写轴登记（payload_satbus R-8，KillRot 优先级 3）：本拍
+                // 注册表（vessel 下标 = caps 组解析），KillRot 同拍跳过该轴。
+                if let Some(vi) = self
+                    .caps
+                    .rcs_groups
+                    .iter()
+                    .find(|g| g.id == *group)
+                    .map(|g| g.vessel_index)
+                {
+                    self.rcs_written.push((vi, ax));
+                }
                 let mut base = BaseController::new(asm, &self.caps);
                 base.set_rcs(group, ax, *level);
+                Vec::new()
             }
             DriveSpec::Action(ActionDrive::Separate { point }) => {
                 let mut base = BaseController::new(asm, &self.caps);
                 let _ = base.separate(point);
+                Vec::new()
+            }
+            DriveSpec::Action(ActionDrive::Jettison) => {
+                // 抛罩（payload_satbus R-3）：目标按 `is_fairing_shell && !detached`
+                // 全局解析（separation::jettison_all，OC↔OR 冻结接口）；无罩瓣
+                // 空操作（返回空 = visit 层不锁存）。
+                crate::separation::jettison_all(asm)
             }
         }
     }
@@ -564,5 +666,57 @@ fn eval_terms(
     match combine {
         Combine::And => terms.iter().all(eval),
         Combine::Or => terms.iter().any(eval),
+    }
+}
+
+/// 驱动写入解析（WORKFLOW.md §5.7 增量模式；设计文档 §10）：`write = "delta"`
+/// 时以激活时刻 [`TargetController::mode()`]（上次激活写入的目标值）为基准
+/// ± Δ——主标量集：nose_to = azimuth + elevation（仰角钳 ±90°；方位角为罗盘
+/// 量不钳，增量填 0 表达纯俯仰）、pitch_to = pitch（钳 ±90°）；throttle 字段
+/// 与 yaw 恒绝对（不在增量集）。当前模式无对应标量（异型模式）时基准取 0
+/// （PitchTo 竖直 = 0 / NoseTo 北向水平 = 0），不跨模式借值。
+///
+/// `write` 缺省（None）或 `target` = 原样绝对目标值（零回归）。仅 NoseTo /
+/// PitchTo 两变体携带 write 字段（serde 层），其余变体恒走绝对路径。
+fn resolve_target_write(cur: TargetMode, desc: &TargetModeDesc) -> TargetMode {
+    const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
+    match desc {
+        TargetModeDesc::NoseTo {
+            azimuth,
+            elevation,
+            throttle,
+            write: Some(WriteMode::Delta),
+        } => {
+            let (az0, el0) = match cur {
+                TargetMode::NoseTo {
+                    azimuth, elevation, ..
+                } => (azimuth, elevation),
+                _ => (0.0, 0.0),
+            };
+            TargetMode::NoseTo {
+                azimuth: az0 + azimuth,
+                elevation: (el0 + elevation).clamp(-HALF_PI, HALF_PI),
+                roll: 0.0,
+                throttle: *throttle,
+            }
+        }
+        TargetModeDesc::PitchTo {
+            pitch,
+            yaw,
+            throttle,
+            write: Some(WriteMode::Delta),
+        } => {
+            let pitch0 = match cur {
+                TargetMode::PitchTo { pitch, .. } => pitch,
+                _ => 0.0,
+            };
+            TargetMode::PitchTo {
+                pitch: (pitch0 + pitch).clamp(-HALF_PI, HALF_PI),
+                yaw: *yaw,
+                roll: 0.0,
+                throttle: *throttle,
+            }
+        }
+        _ => desc.clone().into(),
     }
 }
