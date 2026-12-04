@@ -94,43 +94,44 @@ pub fn add_default_rcs(vessel: &mut Vessel, size: f64, max_thrust: f64) {
     let lin_thrust = max_thrust / 6.0;
     let rcs_isp = 220.0;
 
-    // ── 旋转组（6 推进器）──
-    // 俯仰向上：在 z=+size 处产生 +Y 力。
+    // ── 旋转组（6 推进器；力偶成对反向——2026-12-04 力矩方向修复：
+    // 原移植 #2/#4/#5 三台方向取反半边错，六组力矩同号 → 各轴单向执行器）──
+    // 俯仰向上：在 z=+size 处产生 +Y 力 → 力矩 −X。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, size),
         Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 俯仰向下：在 z=-size 处产生 -Y 力。
+    // 俯仰向下：在 z=-size 处产生 +Y 力 → 力矩 +X（与俯仰上反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, -size),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 偏航左：在 z=+size 处产生 -X 力。
+    // 偏航左：在 z=+size 处产生 -X 力 → 力矩 −Y。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, size),
         Vec3::new(-1.0, 0.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 偏航右：在 z=-size 处产生 +X 力。
+    // 偏航右：在 z=-size 处产生 -X 力 → 力矩 +Y（与偏航左反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, -size),
-        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 滚转左：在 x=+size 处产生 -Y 力。
+    // 滚转左：在 x=+size 处产生 +Y 力 → 力矩 +Z。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(size, 0.0, 0.0),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 滚转右：在 x=-size 处产生 +Y 力。
+    // 滚转右：在 x=-size 处产生 +Y 力 → 力矩 −Z（与滚转左反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(-size, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),
