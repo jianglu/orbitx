@@ -107,6 +107,8 @@ API：`RocketConfig::from_toml_str` / `to_toml_string` / `from_file` / `to_file`
 | `tidaldamp` | float | 否 | — | `0` | 重力梯度阻尼（Orbiter `tidaldamp`） |
 | `structural` | 表 | 否 | — | 缺省不判定 | 结构承载能力（PLAN_2）：`max_dynamic_pressure_pa`/`max_temp_k`/`max_load_accel_mps2`/`max_touchdown_dv_mps`，投影端逐维聚合；判据见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) |
 | `thermal` | 表 | 否 | — | 运行时默认涂层 | 级蒙皮热涂层（空间热平衡，schema 2 不变）：`solar_absorptivity` / `emissivity` / `areal_heat_capacity_j_m2k`，投影端按级内零件面积加权聚合（整流罩遮蔽罩内载荷）；见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §3 |
+| `rcs_max_thrust_n` | float? | 否 | N | 缺省省略（= 无 RCS） | 级默认 RCS 布局总推力（payload_satbus 契约，additive 可选）：非缺省时 runtime 装配后对该级调 `add_default_rcs(vessel, size, max_thrust)`——6 旋转每台 max/2 + 6 平移每台 max/6、Isp 220 s 固定、位置由 size 公式化；`size` = 该级 `geometry.max_radius_m` 回退 `radius`（与 Godot 喷口镜像同源）。注入不经 `stage_spec_from_config`；注入后 `caps.rcs_groups` 自动投影；受 `rcs_enabled` 门控（缺省关，不误耗燃料） |
+| `is_fairing_shell` | bool | 否 | — | `false` | 该级是罩瓣级（payload_satbus 契约，true 才写出）：消费方 = 结构遮蔽判定（[`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §2.5）/ 功能口投影 / `jettison_all` 目标解析 |
 | `cd_mach` | `[[mach, cd], …]` | 否 | — | 运行时默认火箭表 | 轴向阻力 Cd(M) 查表；有表或 `lifting_surfaces` 时走火箭气动路径（见 [`AERO.md`](AERO.md)） |
 | `cn_alpha` | float? | 否 | 1/rad | 运行时 `2.0` | 势流小迎角斜率；力见 [`AERO.md`](AERO.md) |
 | `lifting_surfaces` | `LiftingSurfaceConfig[]` | 否 | — | `[]` | 升力面；`[[stages.lifting_surfaces]]` |
@@ -178,6 +180,28 @@ API：`RocketConfig::from_toml_str` / `to_toml_string` / `from_file` / `to_file`
 | `port` | usize | 本侧端口下标 |
 | `remote_stage` | usize | 对方级下标 |
 | `remote_port` | usize | 对方端口下标 |
+
+### 罩瓣级示例（payload_satbus）
+
+罩瓣级（F1/F2）由 simrocket 导出端扩拆合成（03 §2.3）：`is_fairing_shell = true` +
+分离冲量/翻滚显式写出（**勿依赖兜底**——缺省 0 运行时兜底 0.25 rad/s，罩瓣铰链
+外摆取惯例带内 0.35，见 [`CONFIG_TOML.md`](CONFIG_TOML.md) `separation_tumble_rad_s`
+行与 `orbitx_pending.md`）：
+
+```toml
+[[stages]]
+name = "F1"
+dry_mass = 500.0            # 罩瓣质量（FairingComponent.shells[].mass_kg 投影）
+length = 10.7
+radius = 1.9
+separation_impulse = 2.5    # 分离冲量（undock leave 体分离速度源）
+separation_tumble_rad_s = 0.35   # 显式写出——0.1–0.4 惯例带内建议值，勿依赖兜底
+is_fairing_shell = true     # 罩瓣级标记（结构遮蔽/功能口/jettison 目标解析消费）
+cd_mach = [[0.0, 0.35], [1.1, 0.9], [2.5, 0.5]]
+structural = { max_dynamic_pressure_pa = 45000.0, max_temp_k = 450.0, max_load_accel_mps2 = 19.2, max_touchdown_dv_mps = 6.0 }
+```
+
+载荷模块级则带 `rcs_max_thrust_n = 900.0`（RCS 注入入口，见 StageConfig 表）。
 
 ### 约定
 
@@ -724,6 +748,7 @@ point = "Booster-sep-0"
 | `tvc` | `group`, `pitch`, `yaw` | 设指定 tvc 组目标角 [rad] |
 | `rcs` | `group`, `axis`, `level` | 设指定 rcs 组；`axis ∈ {pitch, yaw, bank}` |
 | `separate` | `point` | 执行分离点；分离后工作流自动重建主 caps |
+| `jettison` | （无） | 抛罩（payload_satbus R-3）：全抛装配内全部 `is_fairing_shell && !detached` 罩瓣级；无罩瓣 = 零操作零错误；重复触发幂等（图驱动层另有 once 锁存）；无 stage 绑定 = 全局解析 |
 | `wait` | `duration` | 等待 `duration` 秒后推进（`duration ≥ 0`） |
 
 `group` / `point` 的 id 由 `ControlCapability` 从 `Assembly` 自动派生（`{vessel}` / `{vessel}-tvc` /
