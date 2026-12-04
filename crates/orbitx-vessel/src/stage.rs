@@ -240,6 +240,10 @@ pub struct StageSpec {
     pub structural: Option<StructuralSpec>,
     /// 级蒙皮热涂层；`None` = 运行时模块默认值。
     pub thermal: Option<SkinThermalSpec>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 消费方：结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析。
+    /// 缺省 false = 普通级（旧档兼容零回归）。
+    pub is_fairing_shell: bool,
 }
 
 impl StageSpec {

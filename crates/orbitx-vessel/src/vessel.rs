@@ -61,6 +61,10 @@ pub struct Vessel {
     pub structural: Option<StructuralSpec>,
     /// 级蒙皮热涂层（空间热平衡；`None` = 运行时模块默认值）。
     pub thermal: Option<SkinThermalSpec>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析的消费标记。
+    /// 缺省 false = 普通级。
+    pub is_fairing_shell: bool,
     /// 蒙皮温度 [K]（集总热模型状态，`thermal.rs` 积分；热失效判据输入）。
     /// 初值 = 台面标准环境温 288.15 K。
     pub skin_temp_k: f64,
@@ -136,6 +140,9 @@ impl Vessel {
             destroyed: false,
             structural: spec.structural,
             thermal: spec.thermal,
+            // 首批交付（协调裁决）：仅字段声明 + 构造缺省 false；spec 级透传
+            // 由 INS-OR 透传链批次按 03 §2.1 接线（StageConfig → StageSpec → 此处）。
+            is_fairing_shell: false,
             skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
@@ -464,6 +471,9 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             emissivity: t.emissivity,
             areal_heat_capacity_j_m2k: t.areal_heat_capacity_j_m2k,
         }),
+        // 首批交付（协调裁决）：构造缺省 false；cfg.is_fairing_shell 透传由
+        // INS-OR 透传链批次接线（03 §2.1）。
+        is_fairing_shell: false,
     }
 }
 
