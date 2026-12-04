@@ -27,15 +27,18 @@
 //!
 //! **触发与优先级（冻结）**：
 //! 1. 臂控：`rcs_enabled == true` 且 vessel 存在 RCS 旋转组且未被销毁；
-//! 2. TargetController 引导中不介入（宿主以 `attitude_targets_opt().is_some()`
-//!    同源判定传入 [`KillRot::tick`] 的 `guidance_active`）——本拍整体 no-op；
-//! 3. 直驱轴不覆盖：`GraphWorkFlow::take_rcs_written()` 返回的本拍
+//! 2. TargetController 引导中不介入——**调用方折算**（runtime 传
+//!    `rcs_enabled && !guided`，`attitude_targets_opt().is_some()` 同源判定）
+//!    → 本拍整体 no-op（armed 挂起、不写不清）；
+//! 3. 直驱轴不覆盖：`WorkFlow::take_rcs_written()` 返回的本拍
 //!    `(vessel_index, axis)` 注册表命中轴跳过，其余轴照写；
 //! 4. 燃料耗尽：RCS 无燃料无推力 → level 写入无效、模式保持 armed、无崩溃
 //!    无错误刷屏（FM-7，声明性语义）。
 //!
 //! tick 挂接（宿主 = orbitx-runtime，INS-OR）：控制 tick 之后、结构判定之前；
-//! 冻结顺序：控制 tick → `take_rcs_written()` → killrot tick。
+//! 冻结顺序：控制 tick → `take_rcs_written()` → killrot tick。跨步状态
+//! `KillRotState` 入宿主 `SimBundle`（Default = Idle；`tick` 电平触发自动
+//! 臂控/退出）。
 
 use orbitx_math::{cross, Vec3};
 use orbitx_vessel::rcs::{set_attitude_rot, RotAxis, ThrusterGroupType};
@@ -45,7 +48,8 @@ use orbitx_vessel::{Assembly, Vessel};
 /// 释放 6 旋转组并 armed → idle。
 pub const EXIT_OMEGA_RAD_S: f64 = 1e-5;
 
-/// 消旋状态（slice 消费端以 `rcs_enabled && |ω|` 派生呈现，本状态为机制侧真值）。
+/// 消旋状态（宿主 `SimBundle.killrot` 持有，Default = Idle；slice 消费端以
+/// `rcs_enabled && |ω|` 派生呈现，本状态为机制侧真值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KillRotState {
     /// 未臂控 / 已收敛退出。
@@ -55,92 +59,75 @@ pub enum KillRotState {
     Armed,
 }
 
-/// KillRot 控制器实例（状态机：Idle ↔ Armed；执行器写入经
-/// `set_attitude_rot` 直达 vessel，不经 caps 点表）。
-#[derive(Debug, Default)]
-pub struct KillRot {
-    state: KillRotState,
-}
-
-impl KillRot {
-    pub fn new() -> Self {
-        Self::default()
+/// 单拍 KillRot（宿主在控制 tick 之后、结构判定之前调用；冻结顺序 03
+/// §8.2-R7：控制 tick → `take_rcs_written()` → 本函数）。
+///
+/// **臂控为电平触发**：`rcs_enabled == true` 即自动启用（契约「载荷激活 RCS
+/// 开启时自动启用」，无需显式 arm）；收敛 / 失能即回 Idle。
+///
+/// - `rcs_enabled`：臂控使能（冻结优先级 1）。**引导门由调用方折算**——runtime
+///   传 `rcs_enabled && !guided`（冻结优先级 2「TargetController 引导中不介入」
+///   在调用点实现）；false → 本拍 no-op（armed 保持挂起，FM-5/7 语义；不释放
+///   6 组——接管拍引导/手控同拍已写入的电平不被本模块清除）。
+/// - `rcs_written`：本拍直驱已写 `(vessel_index, axis)` 注册表（冻结优先级 3，
+///   `WorkFlow::take_rcs_written()` 产物）——命中轴跳过，其余轴照写。
+pub fn tick(
+    asm: &mut Assembly,
+    state: &mut KillRotState,
+    rcs_enabled: bool,
+    rcs_written: &[(usize, RotAxis)],
+    dt: f64,
+) {
+    if !rcs_enabled || dt <= 0.0 {
+        // 失能 / 零步长：本拍 no-op（armed 挂起保持、不写不清——接管拍由
+        // 引导/手控同拍写入的组电平不被清除）。
+        return;
+    }
+    // 作用对象（冻结优先级 1 的 per-vessel 部分）：未分离、未坠毁、未损毁
+    // 且存在 RCS 旋转组。
+    let eligible: Vec<usize> = (0..asm.vessels.len())
+        .filter(|&vi| is_eligible(&asm.vessels[vi]))
+        .collect();
+    if eligible.is_empty() {
+        return;
     }
 
-    /// 当前状态（armed / idle，供宿主 SimBundle / 遥测读取）。
-    pub fn state(&self) -> KillRotState {
-        self.state
-    }
-
-    /// 臂控（载荷激活序列「RCS 开启」时由宿主调用；幂等）。
-    pub fn arm(&mut self) {
-        self.state = KillRotState::Armed;
-    }
-
-    /// 显式撤防（会话重置等）；不写执行器。
-    pub fn disarm(&mut self) {
-        self.state = KillRotState::Idle;
-    }
-
-    /// 每拍执行（宿主在控制 tick 之后、结构判定之前调用）。
-    ///
-    /// - `rcs_enabled`：臂控条件（冻结优先级 1）；false → 本拍 no-op（armed
-    ///   保持挂起，FM-5/7 语义）。
-    /// - `guidance_active`：TargetController 引导中（冻结优先级 2）→ 本拍整体
-    ///   no-op（不写、不退出判定）。
-    /// - `rcs_written`：本拍直驱已写 `(vessel_index, axis)` 注册表（冻结优先级
-    ///   3，`GraphWorkFlow::take_rcs_written()` 产物）——命中轴跳过，其余轴照写。
-    pub fn tick(
-        &mut self,
-        asm: &mut Assembly,
-        rcs_enabled: bool,
-        guidance_active: bool,
-        rcs_written: &[(usize, RotAxis)],
-        dt: f64,
-    ) {
-        if self.state != KillRotState::Armed || !rcs_enabled || guidance_active || dt <= 0.0 {
-            return;
-        }
-        let eligible: Vec<usize> = (0..asm.vessels.len())
-            .filter(|&vi| is_eligible(&asm.vessels[vi]))
-            .collect();
-        if eligible.is_empty() {
-            return;
-        }
-
-        // 退出判定（冻结）：全部 eligible `|ω| < 1e-5` → 释放 6 组 + armed → idle。
-        let all_converged = eligible
-            .iter()
-            .all(|&vi| asm.vessels[vi].state.omega.length() < EXIT_OMEGA_RAD_S);
-        if all_converged {
+    // 退出判定（冻结）：全部 eligible `|ω| < 1e-5` → 释放 6 组 + armed → idle
+    // （再启用自动重臂，收敛拍无写入、无抖动）。
+    let all_converged = eligible
+        .iter()
+        .all(|&vi| asm.vessels[vi].state.omega.length() < EXIT_OMEGA_RAD_S);
+    if all_converged {
+        if *state == KillRotState::Armed {
             for &vi in &eligible {
                 release_rot_groups(&mut asm.vessels[vi]);
             }
-            self.state = KillRotState::Idle;
-            return;
+            *state = KillRotState::Idle;
         }
+        return;
+    }
 
-        for vi in eligible {
-            // 直驱轴命中 → 该船该拍整体跳过？否——冻结口径为「命中轴跳过，
-            // 其余轴照写」，故逐轴判。
-            let v = &mut asm.vessels[vi];
-            let omega = v.state.omega;
-            let inertia = v.inertia_about_com();
-            for axis in [RotAxis::Pitch, RotAxis::Yaw, RotAxis::Bank] {
-                if rcs_written.iter().any(|&(wvi, waxis)| wvi == vi && waxis == axis) {
-                    continue;
-                }
-                let tau_max = axis_torque_capacity(v, axis);
-                if tau_max <= 0.0 {
-                    continue;
-                }
-                let tau = axis_torque_demand(inertia, omega, dt, axis);
-                // 律 → level 映射（符号数据驱动，见模块注释「符号如何闭合」）：
-                // level = −s·τ/τ_max，使作用力矩 s·level·τ_max = −τ = T_req。
-                let s = axis_pos_level_torque_sign(v, axis);
-                let level = (-s * tau / tau_max).clamp(-1.0, 1.0);
-                set_attitude_rot(v, axis, level);
+    *state = KillRotState::Armed;
+    for vi in eligible {
+        // 直驱轴命中 → 该船该拍整体跳过？否——冻结口径为「命中轴跳过，
+        // 其余轴照写」，故逐轴判。
+        let v = &mut asm.vessels[vi];
+        let omega = v.state.omega;
+        let inertia = v.inertia_about_com();
+        for axis in [RotAxis::Pitch, RotAxis::Yaw, RotAxis::Bank] {
+            if rcs_written.iter().any(|&(wvi, waxis)| wvi == vi && waxis == axis) {
+                continue;
             }
+            let tau_max = axis_torque_capacity(v, axis);
+            if tau_max <= 0.0 {
+                continue;
+            }
+            let tau = axis_torque_demand(inertia, omega, dt, axis);
+            // 律 → level 映射（符号数据驱动，见模块注释「符号如何闭合」）：
+            // level = −s·τ/τ_max，使作用力矩 s·level·τ_max = −τ = T_req。
+            let s = axis_pos_level_torque_sign(v, axis);
+            let level = (-s * tau / tau_max).clamp(-1.0, 1.0);
+            set_attitude_rot(v, axis, level);
         }
     }
 }

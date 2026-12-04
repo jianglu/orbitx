@@ -69,7 +69,7 @@ fn omega_len(w: Vec3) -> f64 {
 // ───────────────────────────── WB-2 量纲一致性 ─────────────────────────────
 
 /// WB-2（机器证明级）：任取 ω/I/dt（多组非对称惯量 + 全轴非零 ω，欠饱和区），
-/// 经 KillRot::tick 真实写通路径（律 + 布局符号映射 + set_attitude_rot）一步后
+/// 经 killrot::tick 真实写通路径（律 + 布局符号映射 + set_attitude_rot）一步后
 /// `ω_i′ ≈ 0`（±1e-12 相对容差）。
 ///
 /// 欠饱和说明：写通路径经 `set_attitude_rot`（执行器物理限幅 ±1），一步归零
@@ -122,11 +122,10 @@ fn wb2_dimensional_closure_one_step_null() {
             }
         }
 
-        // 经 KillRot::tick 真实写通（armed + rcs_enabled，无引导无直驱登记）。
-        let mut kr = KillRot::new();
-        kr.arm();
-        kr.tick(&mut asm, true, false, &[], dt);
-        assert_eq!(kr.state(), KillRotState::Armed, "一步归零前不退出");
+        // 经 killrot::tick 真实写通（臂控使能，无直驱登记；电平触发自动臂控）。
+        let mut state = KillRotState::default();
+        tick(&mut asm, &mut state, true, &[], dt);
+        assert_eq!(state, KillRotState::Armed, "一步归零前不退出");
 
         // 同一欧拉方程步进一步 → ω′ ≈ 0。
         let tau_dyn = applied_torque(&asm.vessels[0]);
@@ -176,13 +175,12 @@ fn wb2_orbiter_literal_formula_fails_same_harness() {
         "orbiter 字面公式意外通过了量纲闭合断言（残差 {}）——复核公式转写",
         omega_len(w1)
     );
-    // 对照：同架 v4 律（经 KillRot::tick）残差（量级对照，固化「字面公式差
+    // 对照：同架 v4 律（经 killrot::tick）残差（量级对照，固化「字面公式差
     // 数个量级」的口径）。
     let mut asm2 = rcs_vessel("wb2c", 480.0, inertia, size, max_thrust);
     asm2.vessels[0].state.omega = omega;
-    let mut kr = KillRot::new();
-    kr.arm();
-    kr.tick(&mut asm2, true, false, &[], dt);
+    let mut state = KillRotState::default();
+    tick(&mut asm2, &mut state, true, &[], dt);
     let w_ok = step_omega(omega, applied_torque(&asm2.vessels[0]), inertia, dt);
     assert!(omega_len(w_ok) <= tol);
     assert!(
@@ -220,21 +218,21 @@ fn wb3_convergence_exit_and_max_angular_moment() {
         }
     }
 
-    let mut kr = KillRot::new();
-    kr.arm();
-    assert_eq!(kr.state(), KillRotState::Armed);
+    // 臂控电平触发：首拍 tick 即自动 armed（无需显式 arm）。
+    let mut state = KillRotState::default();
 
     // 饱和 bang-bang 收敛：迭代「tick 写档 → 动力学响应」至退出（上限防死
     // 循环）。写档本身不改 ω，收敛性断言置于响应步之后（|ω| 每响应步不增）。
     let mut steps = 0;
-    while kr.state() == KillRotState::Armed {
+    loop {
         let w_before = asm.vessels[0].state.omega.length();
-        kr.tick(&mut asm, true, false, &[], dt);
+        tick(&mut asm, &mut state, true, &[], dt);
         steps += 1;
         assert!(steps < 10_000, "WB-3 未在限定步数内退出");
-        if kr.state() == KillRotState::Idle {
+        if state == KillRotState::Idle {
             break;
         }
+        assert_eq!(state, KillRotState::Armed, "收敛前须为 armed");
         // 动力学响应（与 production 同一欧拉方程；测试不步进全 Assembly
         // 以隔离重力梯度 / 气动项）。
         let tau_dyn = applied_torque(&asm.vessels[0]);
@@ -250,7 +248,7 @@ fn wb3_convergence_exit_and_max_angular_moment() {
         asm.vessels[0].state.omega.length() < EXIT_OMEGA_RAD_S,
         "退出时 |ω| 未达阈值"
     );
-    assert_eq!(kr.state(), KillRotState::Idle, "armed → idle");
+    assert_eq!(state, KillRotState::Idle, "armed → idle");
     // 6 组清零（正负 6 组全 0）。
     let v = &asm.vessels[0];
     for g in [
@@ -267,21 +265,22 @@ fn wb3_convergence_exit_and_max_angular_moment() {
     let _ = steps;
 }
 
-/// WB-3 补充：退出后 armed 不自动重臂（避免阈值附近抖动写组）；显式 arm()
-/// 才重新进入。
+/// WB-3 补充：阈值附近无写入抖动——收敛退出后（电平触发语义下再 tick 立即
+/// 判收敛），状态恒 Idle、6 组保持清零。
 #[test]
 fn wb3_exit_does_not_rearm() {
     let dt = 0.02;
     let inertia = Vec3::new(1200.0, 95.0, 1350.0);
     let mut asm = rcs_vessel("wb3b", 480.0, inertia, 1.9, 900.0);
     asm.vessels[0].state.omega = Vec3::new(1e-7, 0.0, -2e-7); // 已低于阈值
-    let mut kr = KillRot::new();
-    kr.arm();
-    kr.tick(&mut asm, true, false, &[], dt);
-    assert_eq!(kr.state(), KillRotState::Idle, "低于阈值当拍退出");
-    // 再 tick：保持 Idle（不重臂、不写组）。
-    kr.tick(&mut asm, true, false, &[], dt);
-    assert_eq!(kr.state(), KillRotState::Idle);
+    let mut state = KillRotState::default();
+    tick(&mut asm, &mut state, true, &[], dt);
+    assert_eq!(state, KillRotState::Idle, "低于阈值当拍退出");
+    // 再 tick：立即再判收敛 → 保持 Idle（不写组、无 armed/idle 抖动）。
+    for _ in 0..5 {
+        tick(&mut asm, &mut state, true, &[], dt);
+        assert_eq!(state, KillRotState::Idle);
+    }
     for g in [ThrusterGroupType::AttPitchUp, ThrusterGroupType::AttYawRight] {
         assert_eq!(orbitx_vessel::rcs::get_group_level(&asm.vessels[0], g), 0.0);
     }
@@ -289,25 +288,41 @@ fn wb3_exit_does_not_rearm() {
 
 // ───────────────────────────── WB-4 优先级 ─────────────────────────────
 
-/// WB-4a：TargetController 引导中（`guidance_active = true`）→ 本拍 no-op
-/// （不写任何轴、保持 armed）。
+/// WB-4a：TargetController 引导中（冻结优先级 2，调用方折算 `rcs_armed =
+/// rcs_enabled && !guided` → 本模块收到 `rcs_enabled = false`）→ 本拍 no-op
+/// （不写、不清、armed 挂起——接管拍引导/手控同拍已写入的电平不被清除）。
 #[test]
 fn wb4_guidance_active_noop() {
     let dt = 0.02;
     let inertia = Vec3::new(1200.0, 95.0, 1350.0);
     let mut asm = rcs_vessel("wb4a", 480.0, inertia, 1.9, 900.0);
     asm.vessels[0].state.omega = Vec3::new(0.2, -0.1, 0.15);
-    let mut kr = KillRot::new();
-    kr.arm();
+    let mut state = KillRotState::default();
 
-    kr.tick(&mut asm, true, true, &[], dt);
-    assert_eq!(kr.state(), KillRotState::Armed, "引导中保持 armed");
-    // 全部推进器 level 未被写入（恒 0）。
-    assert!(asm.vessels[0].thrusters.iter().all(|t| t.level == 0.0));
-
-    // 对照：无引导同拍照写（bang-bang 饱和 → 至少一轴非零）。
-    kr.tick(&mut asm, true, false, &[], dt);
+    // 先消旋一拍（armed + 写组电平）。
+    tick(&mut asm, &mut state, true, &[], dt);
+    assert_eq!(state, KillRotState::Armed);
     assert!(asm.vessels[0].thrusters.iter().any(|t| t.level != 0.0));
+
+    // 引导接管拍（调用方传 false）：no-op——armed 挂起、既存电平不清除
+    // （清除会吃掉引导同拍写入的电平；引导/手控接管后各组电平由其自写）。
+    tick(&mut asm, &mut state, false, &[], dt);
+    assert_eq!(state, KillRotState::Armed, "引导拍 armed 挂起保持");
+    let after = tick_wrote_levels(&asm);
+
+    // 引导结束（调用方恢复 true）：立即重臂照写。
+    tick(&mut asm, &mut state, true, &[], dt);
+    assert_eq!(state, KillRotState::Armed);
+    assert!(tick_wrote_levels(&asm), "恢复臂控后照写");
+    assert!(after, "挂起拍不清除既存电平");
+}
+
+/// 当前是否存在非零组电平（接管拍挂起不清除的断言辅助）。
+fn tick_wrote_levels(asm: &Assembly) -> bool {
+    asm.vessels[0]
+        .thrusters
+        .iter()
+        .any(|t| t.level != 0.0)
 }
 
 /// WB-4b：直驱轴注册表命中轴该拍不覆盖，其余轴照写。
@@ -317,15 +332,15 @@ fn wb4_direct_drive_axis_not_overwritten() {
     let inertia = Vec3::new(1200.0, 95.0, 1350.0);
     let mut asm = rcs_vessel("wb4b", 480.0, inertia, 1.9, 900.0);
     asm.vessels[0].state.omega = Vec3::new(0.2, -0.1, 0.15);
-    let mut kr = KillRot::new();
-    kr.arm();
+    let mut state = KillRotState::default();
 
     // 直驱先写 Pitch（模拟 GraphWorkFlow exec_drive RCS 分支写轴）：
     // 独立于 KillRot 直写组电平（外部权威值），并登记注册表。
     orbitx_vessel::rcs::set_attitude_rot(&mut asm.vessels[0], RotAxis::Pitch, 0.37);
     let written = vec![(0usize, RotAxis::Pitch)];
 
-    kr.tick(&mut asm, true, false, &written, dt);
+    tick(&mut asm, &mut state, true, &written, dt);
+    assert_eq!(state, KillRotState::Armed);
 
     // Pitch 保留直驱权威值（KillRot 未覆盖）。
     let lvl_pitch = orbitx_vessel::rcs::get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp);
@@ -352,23 +367,32 @@ fn wb4_rcs_disabled_and_ineligible_skip() {
     let inertia = Vec3::new(1200.0, 95.0, 1350.0);
     let mut asm = rcs_vessel("wb4c", 480.0, inertia, 1.9, 900.0);
     asm.vessels[0].state.omega = Vec3::new(0.2, -0.1, 0.15);
-    let mut kr = KillRot::new();
-    kr.arm();
+    let mut state = KillRotState::default();
 
-    // rcs_enabled = false：no-op（armed 挂起保持）。
-    kr.tick(&mut asm, false, false, &[], dt);
-    assert_eq!(kr.state(), KillRotState::Armed);
-    assert!(asm.vessels[0].thrusters.iter().all(|t| t.level == 0.0));
+    // 先臂控一拍（armed）。
+    tick(&mut asm, &mut state, true, &[], dt);
+    assert_eq!(state, KillRotState::Armed);
+
+    // rcs_enabled = false：no-op（armed 挂起保持、不清电平——挂起语义）。
+    tick(&mut asm, &mut state, false, &[], dt);
+    assert_eq!(state, KillRotState::Armed);
+    assert!(
+        asm.vessels[0].thrusters.iter().any(|t| t.level != 0.0),
+        "挂起拍不清除既存电平"
+    );
 
     // destroyed 船：不被写（eligible 排除）。
     asm.vessels[0].destroyed = true;
-    kr.tick(&mut asm, true, false, &[], dt);
+    for t in &mut asm.vessels[0].thrusters {
+        t.level = 0.0;
+    }
+    tick(&mut asm, &mut state, true, &[], dt);
     assert!(asm.vessels[0].thrusters.iter().all(|t| t.level == 0.0));
     asm.vessels[0].destroyed = false;
 
     // detached 船：不被写。
     asm.vessels[0].detached = true;
-    kr.tick(&mut asm, true, false, &[], dt);
+    tick(&mut asm, &mut state, true, &[], dt);
     assert!(asm.vessels[0].thrusters.iter().all(|t| t.level == 0.0));
 }
 
@@ -380,12 +404,11 @@ fn wb4_fuel_exhausted_armed_suspended() {
     let mut asm = rcs_vessel("wb4d", 480.0, inertia, 1.9, 900.0);
     asm.vessels[0].state.omega = Vec3::new(0.2, -0.1, 0.15);
     asm.vessels[0].drain_fuel();
-    let mut kr = KillRot::new();
-    kr.arm();
+    let mut state = KillRotState::default();
     // 多拍 tick：电平照写（组电平非零），但 ω 不动（无推力）且 armed 保持。
     for _ in 0..5 {
-        kr.tick(&mut asm, true, false, &[], dt);
-        assert_eq!(kr.state(), KillRotState::Armed, "燃料耗尽 armed 挂起");
+        tick(&mut asm, &mut state, true, &[], dt);
+        assert_eq!(state, KillRotState::Armed, "燃料耗尽 armed 挂起");
     }
     let w = asm.vessels[0].state.omega.length();
     let w0 = Vec3::new(0.2, -0.1, 0.15).length();

@@ -248,21 +248,30 @@ level 经真实执行器一步后 ω′ ≈ 0（±1e-12 相对容差）。律的
 **触发与优先级（冻结）**：
 1. **臂控**：`rcs_enabled == true` 且 vessel 存在 RCS 旋转组且未被销毁
    （per-vessel：!detached && !crashed && !destroyed）；
-2. **TargetController 引导中不介入**：`attitude_targets_opt().is_some()` 同源判定
-   （宿主传入 `guidance_active`）→ 本拍整体 no-op（bang-bang 优先防打架）；
+2. **TargetController 引导中不介入**：`attitude_targets_opt().is_some()` 同源判定，
+   由宿主折算进臂控使能（runtime 传 `rcs_enabled && !guided`）→ 本拍整体 no-op
+   （armed 挂起、不写不清——接管拍引导/手控同拍已写入的电平不被本模块清除，
+   bang-bang 优先防打架）；
 3. **直驱轴不覆盖**：`GraphWorkFlow::take_rcs_written()` 登记的本拍
    `(vessel_index, axis)` 命中轴跳过，其余轴照写；
 4. **燃料耗尽**：RCS 无燃料无推力 → level 写入无效、模式保持 armed、无崩溃无
    错误刷屏（FM-7，声明性；`wb4_fuel_exhausted_armed_suspended` 固化）。
 
-退出后 armed **不**自动重臂（防阈值附近抖动；宿主激活序列显式 `arm()` 才重入，
-`wb3_exit_does_not_rearm` 固化）。
+**臂控为电平触发**：`rcs_enabled == true` 自动启用，无需显式 arm（宿主
+`SimBundle.killrot: KillRotState` 持跨步状态，Default = Idle）；退出后阈值附近
+无写入抖动——收敛拍释放 6 组回 Idle，后续 tick 立即再判收敛、零写入
+（`wb3_exit_does_not_rearm` 固化）。失能（调用方传 false）= 挂起不释放，
+接管拍电平主权交引导/手控。API = 自由函数
+`killrot::tick(&mut Assembly, &mut KillRotState, rcs_enabled, &[(usize, RotAxis)], dt)`
+（INS-OR 已落挂接调用的对齐形态）。
 
 **RCS 真值通道扩展注记（super 类图扩口，冻结）**：`apply_input` WorkFlow 臂增加
 `InputCmd::SetRcsEnabled` 处理（WorkFlow 控制态存 `rcs_enabled` 标志 +
 `rcs_state()` 回读，缺省 false 零回归）——属 orbitx-runtime 接线（INS-OR）；本
-crate 侧配套 = 图 RCS 直驱写轴注册表（`GraphWorkFlow::take_rcs_written()`，OC↔OR
-冻结接口）与 KillRot tick 入口。
+crate 侧配套 = `WorkFlow` trait 直驱写轴注册表 / 激活事件取走 / 分离后 caps
+重建通知三默认方法（`take_rcs_written` / `take_activated_events` /
+`after_separation`，OC↔OR 冻结接口；`GraphWorkFlow` 覆写，线性工作流缺省空）
+与 KillRot tick 入口。
 
 ## 热路径性能
 

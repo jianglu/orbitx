@@ -157,22 +157,6 @@ impl GraphWorkFlow {
         &self.caps
     }
 
-    /// 本拍 RCS 直驱写轴注册表（OC↔OR **冻结接口 #3**，`payload_satbus` R-8）：
-    /// 返回本拍 `exec_drive` RCS 分支登记的全部 `(vessel_index, axis)`，取走即
-    /// 清空。宿主在控制 tick 之后、killrot tick 之前调用（冻结顺序 03 §8.2-R7）；
-    /// tick 起点亦清空（=「本拍」语义双保险）。
-    pub fn take_rcs_written(&mut self) -> Vec<(usize, RotAxis)> {
-        std::mem::take(&mut self.rcs_written)
-    }
-
-    /// 级段激活事件队列（OC↔OR **冻结接口 #3**，`payload_satbus` R-6）：返回
-    /// `(级名, 激活 step_index)` 全量并取走即清空；宿主每拍调用 → TTL 队列 →
-    /// slice `stage_activated_events`（`born_t_ms` 由宿主权威派生，消费端按
-    /// `(born_t_ms, stage)` 去重——镜像 separation_queue 语义）。
-    pub fn take_activated_events(&mut self) -> Vec<(String, u64)> {
-        std::mem::take(&mut self.activated_events)
-    }
-
     /// 测试用：直接改主节点状态。进入 ACTIVE 时重置子树。
     pub fn force_state(&mut self, id: &str, state: MainState) {
         if state == MainState::Active {
@@ -205,13 +189,16 @@ impl GraphWorkFlow {
         self.main_state.insert(id.to_string(), MainState::Active);
         // 级段激活事件（payload_satbus R-6，03 §4.5）：主节点**首次**迁移到
         // Active 的分支记录 `(级名, step_index)`；早退（已 Active）+ Activate
-        // 节点 once_spent 双保险保证同一激活不重复发射。born_t_ms 由宿主
+        // 节点 once_spent 双保险保证同一激活不重复发射。空级名不发射（防御，
+        // 校验器拒绝空 stage，此臂常规不可达）。born_t_ms 由宿主
         // （orbitx-runtime）在 take 时按其时钟权威派生。
         if let Some(crate::workflow::graph::NodeBody::Main { stage }) =
             self.ir.nodes.get(self.index.get(id).copied().unwrap_or(usize::MAX))
                 .map(|n| n.body.clone())
         {
-            self.activated_events.push((stage, self.last_step_index));
+            if !stage.is_empty() {
+                self.activated_events.push((stage, self.last_step_index));
+            }
         }
         self.reset_subtree(id);
     }
@@ -409,6 +396,30 @@ impl WorkFlow for GraphWorkFlow {
 
     fn nose_target(&self) -> Option<[f64; 3]> {
         self.target.nose_cmd()
+    }
+
+    /// 本拍 RCS 直驱写轴注册表（OC↔OR **冻结接口 #3**，`payload_satbus` R-8）：
+    /// 返回本拍 `exec_drive` RCS 分支登记的全部 `(vessel_index, axis)`，取走即
+    /// 清空。宿主在控制 tick 之后、killrot tick 之前调用（冻结顺序 03 §8.2-R7）；
+    /// tick 起点亦清空（=「本拍」语义双保险）。
+    fn take_rcs_written(&mut self) -> Vec<(usize, RotAxis)> {
+        std::mem::take(&mut self.rcs_written)
+    }
+
+    /// 级段激活事件队列（OC↔OR **冻结接口 #3**，`payload_satbus` R-6）：返回
+    /// `(级名, 激活 step_index)` 全量并取走即清空；宿主每拍调用 → TTL 队列 →
+    /// slice `stage_activated_events`（`born_t_ms` 由宿主权威派生，消费端按
+    /// `(born_t_ms, stage)` 去重——镜像 separation_queue 语义）。
+    fn take_activated_events(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.activated_events)
+    }
+
+    /// 分离类输入通道（Separate/Jettison，03 §4.2 apply_input 扩通道）后的
+    /// caps 重建通知：与图内 Separate/Jettison 驱动分支同语义——caps 重建 +
+    /// 回显锁存归零（旧锁存属于已抛掉舱段）。图内驱动分支各自重建，不经此。
+    fn after_separation(&mut self, asm: &Assembly) {
+        self.caps = ControlCapability::for_primary(asm);
+        self.last_throttle = 0.0;
     }
 }
 
