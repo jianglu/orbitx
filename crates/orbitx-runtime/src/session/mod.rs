@@ -82,6 +82,12 @@ pub struct SimBundle {
     pub surface: Option<crate::surface_session::SurfaceSession>,
     /// PLAN_2 结构失效模块跨步状态（判定/触地 Δv/链式队列/爆炸事件）。
     pub structural: crate::structural::StructuralState,
+    /// payload_satbus R-6：StageActivated 事件 TTL 队列（镜像 separations 模式；
+    /// 挂 SimBundle——Reset 重建装配时随会话自然作废，无需显式 clear）。
+    pub activated: crate::runtime::activated_queue::ActivatedQueue,
+    /// payload_satbus R-8：KillRot 跨步状态（armed/退出；OC killrot 模块，
+    /// runtime tick 挂接：控制 tick → take_rcs_written → killrot tick）。
+    pub killrot: orbitx_controller::killrot::KillRotState,
 }
 
 impl SimBundle {
@@ -98,7 +104,15 @@ pub enum ActiveControl {
         controller: TargetController,
         caps: ControlCapability,
     },
-    WorkFlow(Box<dyn WorkFlow>),
+    /// WorkFlow 控制态。`rcs_enabled` = payload_satbus R-8「RCS 真值通道」
+    /// 臂控标志（`InputCmd::SetRcsEnabled` 存入、`rcs_state` 回读，缺省
+    /// false 存量零回归）：激活序列「RCS 开启」与 HUD RCS 灯的 orbitx 侧
+    /// 真值（架构文档 §4.4；标志存 WorkFlow 控制态，实现落 ActiveControl
+    /// 变体字段——行为逐条一致，见交付说明实现注记）。
+    WorkFlow {
+        wf: Box<dyn WorkFlow>,
+        rcs_enabled: bool,
+    },
 }
 
 impl ActiveControl {
@@ -106,7 +120,7 @@ impl ActiveControl {
         match self {
             Self::Base => "control:base",
             Self::Manual { .. } => "control:target",
-            Self::WorkFlow(_) => "workflow",
+            Self::WorkFlow { .. } => "workflow",
         }
     }
 
@@ -117,7 +131,43 @@ impl ActiveControl {
                 let mut base = orbitx_controller::base::BaseController::new(asm, caps);
                 orbitx_controller::base::Controller::tick(controller, &mut base, dt);
             }
-            Self::WorkFlow(wf) => wf.tick(asm, slice, dt),
+            Self::WorkFlow { wf, .. } => wf.tick(asm, slice, dt),
+        }
+    }
+
+    /// 图编排直驱轴注册表取走（OC↔OR 冻结接口 #3 的 runtime 侧委托；
+    /// Manual/Base 恒空）。tick 冻结顺序：控制 tick → take → killrot tick。
+    pub fn take_rcs_written(&mut self) -> Vec<(usize, orbitx_vessel::RotAxis)> {
+        match self {
+            Self::WorkFlow { wf, .. } => wf.take_rcs_written(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 图编排主节点激活事件取走（OC↔OR 冻结接口 #3；Manual/Base 恒空）。
+    pub fn take_activated_events(&mut self) -> Vec<(String, u64)> {
+        match self {
+            Self::WorkFlow { wf, .. } => wf.take_activated_events(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 分离类输入通道（Separate/Jettison）后的 caps 重建通知：Manual 臂重建
+    /// 自身 caps（与既有 Separate 臂同语义）；WorkFlow 臂经 trait 通知图重建。
+    fn notify_separation(&mut self, asm: &Assembly) {
+        match self {
+            Self::Manual { caps, .. } => *caps = ControlCapability::for_primary(asm),
+            Self::WorkFlow { wf, .. } => wf.after_separation(asm),
+            Self::Base => {}
+        }
+    }
+
+    /// RCS 臂控开关指令回显（黑匣子控制摘要等无装配上下文的轻量读）。
+    pub fn rcs_enabled_cmd(&self) -> bool {
+        match self {
+            Self::Manual { controller, .. } => controller.rcs_enabled(),
+            Self::WorkFlow { rcs_enabled, .. } => *rcs_enabled,
+            Self::Base => false,
         }
     }
 
@@ -184,6 +234,14 @@ impl ActiveControl {
                     }
                 }
                 InputCmd::WorkflowIgnite => {}
+                InputCmd::Jettison => {
+                    // payload_satbus R-3 手动兜底通道：全抛罩瓣（按标记全局
+                    // 解析；无罩瓣 = 零操作）。分离后重建 caps（同 Separate 臂）。
+                    let jettisoned = orbitx_controller::separation::jettison_all(asm);
+                    if !jettisoned.is_empty() {
+                        self.notify_separation(asm);
+                    }
+                }
                 InputCmd::SetAttitudeNose {
                     azimuth,
                     elevation,
@@ -199,9 +257,29 @@ impl ActiveControl {
                     controller.reset_turn();
                 }
             },
-            Self::WorkFlow(wf) => {
-                if matches!(cmd, InputCmd::WorkflowIgnite) {
-                    wf.ignite();
+            Self::WorkFlow { wf, rcs_enabled } => {
+                // 扩通道第一刀（R-3.5 / 03 §4.2）：Jettison 在 WorkFlow 控制态
+                // 生效（Godot 激活序列补抛 / 手动兜底）。**不**复活 Separate 的
+                // WorkFlow 臂——其兜底语义 pick_separate_point 会同轴拆级，违背
+                // 「无罩瓣时空操作」；Jettison 按标记解析、无目标即空操作。
+                match cmd {
+                    InputCmd::WorkflowIgnite => wf.ignite(),
+                    InputCmd::Jettison => {
+                        let jettisoned = orbitx_controller::separation::jettison_all(asm);
+                        if !jettisoned.is_empty() {
+                            self.notify_separation(asm);
+                        }
+                    }
+                    InputCmd::SetRcsEnabled { enabled } => {
+                        // RCS 真值通道（R-8 / 03 §4.4）：WorkFlow 控制态存标志，
+                        // `rcs_state` 回读；KillRot 臂控条件消费同一真值。
+                        *rcs_enabled = enabled;
+                    }
+                    _ => {
+                        // 其余输入（Separate/Throttle/…）在 WorkFlow 控制态维持
+                        // 现状忽略（v13 语义零回归；Separate 可用性复核见交付
+                        // 说明首日专项）。
+                    }
                 }
             }
             Self::Base => {}
@@ -211,7 +289,7 @@ impl ActiveControl {
     pub fn throttle_cmd(&self) -> f64 {
         match self {
             Self::Manual { controller, .. } => controller.mode().throttle(),
-            Self::WorkFlow(wf) => wf.throttle_cmd(),
+            Self::WorkFlow { wf, .. } => wf.throttle_cmd(),
             Self::Base => 0.0,
         }
     }
@@ -219,25 +297,40 @@ impl ActiveControl {
     /// Halt 停机动作（WorkFlow 图锁存；Base / Manual 恒 `None`）。
     pub fn halt_action(&self) -> Option<orbitx_controller::workflow::HaltAction> {
         match self {
-            Self::WorkFlow(wf) => wf.halt_action(),
+            Self::WorkFlow { wf, .. } => wf.halt_action(),
             _ => None,
         }
     }
 
     /// Reset 接线：复位 halt 锁存与图调度状态（Base / Manual no-op）。
     pub fn reset_halt_state(&mut self) {
-        if let Self::WorkFlow(wf) = self {
+        if let Self::WorkFlow { wf, .. } = self {
             wf.reset_halt_state();
         }
     }
 
     /// RCS 姿态参与开关状态与船是否有 RCS 组（HUD 回显）。
-    pub fn rcs_state(&self) -> (bool, bool) {
+    ///
+    /// WorkFlow 臂：臂控标志回读（R-8 真值通道，缺省 false 存量零回归）+
+    /// 装配扫描主簇 RCS 组（与 `ControlCapability::for_primary` 的
+    /// `rcs_groups` 投影同口径——primary 簇 vessel 的 `thruster_groups`）。
+    pub fn rcs_state(&self, asm: &Assembly) -> (bool, bool) {
         match self {
             Self::Manual { controller, caps } => {
                 (controller.rcs_enabled(), !caps.rcs_groups.is_empty())
             }
-            Self::WorkFlow(_) | Self::Base => (false, false),
+            Self::WorkFlow { rcs_enabled, .. } => {
+                let has_rcs = asm
+                    .components
+                    .iter()
+                    .any(|c| {
+                        asm.vessels
+                            .get(c.vessel_index)
+                            .is_some_and(|v| !v.thruster_groups.is_empty())
+                    });
+                (*rcs_enabled, has_rcs)
+            }
+            Self::Base => (false, false),
         }
     }
 
@@ -246,7 +339,7 @@ impl ActiveControl {
             Self::Manual { controller, .. } => {
                 orbitx_controller::workflow::attitude_from_target(controller)
             }
-            Self::WorkFlow(wf) => wf.attitude_targets(),
+            Self::WorkFlow { wf, .. } => wf.attitude_targets(),
             Self::Base => (0.0, 0.0, 0.0),
         }
     }
@@ -258,7 +351,7 @@ impl ActiveControl {
             Self::Manual { controller, .. } => Some(
                 orbitx_controller::workflow::attitude_from_target(controller),
             ),
-            Self::WorkFlow(wf) => wf.attitude_targets_opt(),
+            Self::WorkFlow { wf, .. } => wf.attitude_targets_opt(),
             Self::Base => None,
         }
     }
@@ -268,7 +361,7 @@ impl ActiveControl {
     pub fn nose_target(&self) -> Option<[f64; 3]> {
         match self {
             Self::Manual { controller, .. } => controller.nose_cmd(),
-            Self::WorkFlow(wf) => wf.nose_target(),
+            Self::WorkFlow { wf, .. } => wf.nose_target(),
             Self::Base => None,
         }
     }
@@ -346,6 +439,12 @@ pub fn build_sim_bundle(
         )
     };
     let mut asm = make_assembly(&stages, init, &links);
+    // payload_satbus R-7 默认 RCS 注入（03 §4.8，WB-18）：对 `rcs_max_thrust_n`
+    // 非空级在装配构造后直接 `add_default_rcs`（**不经** `stage_spec_from_config`
+    // ——其保持零改动）。size = 该级几何径向特征尺寸 `max_radius_m` 回退
+    // `radius`（与 Godot 喷口镜像同源，WB-15 对拍口径）；vessels 与 stages
+    // 下标一一对应（Assembly::with_dock_links 构造序）。
+    inject_default_rcs(&mut asm, &stages, &session.rocket.stages);
     for v in &mut asm.vessels {
         if v.rdrag.length() < 1e-12 {
             v.rdrag = Vec3::new(1.0, 0.1, 1.0);
@@ -411,6 +510,8 @@ pub fn build_sim_bundle(
     Ok(SimBundle {
         asm,
         structural: Default::default(),
+        activated: crate::runtime::activated_queue::ActivatedQueue::new(),
+        killrot: Default::default(),
         control,
         world: World::new(
             psys,
@@ -433,6 +534,33 @@ pub fn build_sim_bundle(
         acc_tracker: SpeedDiffTracker::default(),
         surface: surface_sess,
     })
+}
+
+/// payload_satbus R-7（03 §4.8 / WB-14/18）：对 `rcs_max_thrust_n` 非空级注入
+/// 默认 12 喷口 RCS（6 旋转每台 max/2 + 6 平移每台 max/6、Isp 220 s、位置由
+/// size 公式化——`add_default_rcs` 布局）。注入后 `caps.rcs_groups` 自动投影
+/// （build_active_control 在其后构造，零改动口径）；`rcs_enabled` 缺省关
+/// （WorkFlow 臂标志 false / target 模式 R 键关），上升段不耗模块燃料。
+pub(crate) fn inject_default_rcs(
+    asm: &mut Assembly,
+    stage_specs: &[StageSpec],
+    stage_cfgs: &[orbitx_config::StageConfig],
+) {
+    for (i, cfg_stage) in stage_cfgs.iter().enumerate() {
+        let Some(max_thrust) = cfg_stage.rcs_max_thrust_n else {
+            continue;
+        };
+        let Some(v) = asm.vessels.get_mut(i) else {
+            continue;
+        };
+        // size = 该级几何径向特征尺寸：schema 2 `geometry.max_radius_m` 回退
+        // schema 1 `radius`（StageSpec::geometry 统一入口，与底部/海拔同源）。
+        let size = stage_specs
+            .get(i)
+            .map(|s| s.geometry().max_radius_m)
+            .unwrap_or(cfg_stage.radius);
+        orbitx_vessel::add_default_rcs(v, size, max_thrust);
+    }
 }
 
 /// 级表显示序：芯级栈按 root 系 Y 降序（上→下），再侧挂按方位角。
@@ -495,12 +623,19 @@ fn build_active_control(
             Ok(ActiveControl::Manual { controller, caps })
         }
         SessionControl::WorkFlow { desc, .. } => match build_control(desc, asm, mu) {
-            Control::WorkFlow(wf) => Ok(ActiveControl::WorkFlow(wf)),
+            // rcs_enabled 缺省 false（R-8 真值通道缺省零回归；SetRcsEnabled 存入）。
+            Control::WorkFlow(wf) => Ok(ActiveControl::WorkFlow {
+                wf,
+                rcs_enabled: false,
+            }),
             Control::Controller(_) => Err("build_control returned Controller".into()),
         },
-        SessionControl::Graph { ir, .. } => {
-            build_graph_workflow(ir, asm, mu).map(ActiveControl::WorkFlow)
-        }
+        SessionControl::Graph { ir, .. } => build_graph_workflow(ir, asm, mu).map(|wf| {
+            ActiveControl::WorkFlow {
+                wf,
+                rcs_enabled: false,
+            }
+        }),
     }
 }
 

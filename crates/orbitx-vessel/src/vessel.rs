@@ -140,9 +140,9 @@ impl Vessel {
             destroyed: false,
             structural: spec.structural,
             thermal: spec.thermal,
-            // 首批交付（协调裁决）：仅字段声明 + 构造缺省 false；spec 级透传
-            // 由 INS-OR 透传链批次按 03 §2.1 接线（StageConfig → StageSpec → 此处）。
-            is_fairing_shell: false,
+            // is_fairing_shell 透传（payload_satbus §2.1，INS-OR）：
+            // StageConfig → StageSpec → Vessel 全链同键名。
+            is_fairing_shell: spec.is_fairing_shell,
             skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
@@ -471,9 +471,9 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             emissivity: t.emissivity,
             areal_heat_capacity_j_m2k: t.areal_heat_capacity_j_m2k,
         }),
-        // 首批交付（协调裁决）：构造缺省 false；cfg.is_fairing_shell 透传由
-        // INS-OR 透传链批次接线（03 §2.1）。
-        is_fairing_shell: false,
+        // is_fairing_shell 透传（payload_satbus 键名契约 §2.1）：sim.toml
+        // SimStage.is_fairing_shell → StageConfig 同名键 → StageSpec → Vessel。
+        is_fairing_shell: cfg.is_fairing_shell,
     }
 }
 
