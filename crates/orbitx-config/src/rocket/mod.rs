@@ -238,6 +238,22 @@ pub struct StageConfig {
     /// 级蒙皮热涂层（空间热平衡；面积加权有效值）。缺省 = 运行时模块默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<SkinThermalConfig>,
+    /// 级默认 RCS 布局总推力 [N]（payload_satbus 键名契约，架构文档 §2.1；
+    /// additive 可选，旧档缺省省略 = None = 该级无 RCS，行为逐位不变）。
+    /// 非 None 时 runtime 在装配后对该级 vessel 调
+    /// `add_default_rcs(vessel, size, max_thrust)`（rcs/mod.rs：6 旋转每台
+    /// max/2 + 6 平移每台 max/6、Isp 220 s 固定、位置由 size 公式化）；
+    /// `size` = 该级几何径向特征尺寸（`geometry.max_radius_m` 回退 `radius`，
+    /// 与 Godot 喷口镜像同源）。注入不经 `stage_spec_from_config`（§4.8，
+    /// 其保持零改动）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcs_max_thrust_n: Option<f64>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 消费方：① orbitx 结构遮蔽判定（§4.3 `fairing_shielded`）；
+    /// ② 功能口投影；③ `jettison_all` 目标解析；④ check 工具。
+    /// 缺省 false = 普通级（旧档兼容零回归）。导出端罩瓣合成级恒 true。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_fairing_shell: bool,
 }
 
 /// 级蒙皮热涂层参数（投影端按级内零件面积加权聚合；空间热平衡用）。
