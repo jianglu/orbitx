@@ -81,6 +81,10 @@ pub struct Slice {
     /// 窗口内每片重发、消费端去重）。
     #[serde(default)]
     pub explosion_events: Vec<ExplosionEventTelem>,
+    /// 级段激活事件 TTL 队列快照（payload_satbus R-6；语义与 separated_events
+    /// 完全同构：窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。
+    #[serde(default)]
+    pub stage_activated_events: Vec<StageActivatedTelem>,
 }
 
 /// 单次分离事件遥测（TTL 队列快照元素，P45 拆级视觉权威通道）。
@@ -90,6 +94,16 @@ pub struct SeparationEventTelem {
     pub born_t_ms: u64,
     /// 被拆走的 vessel 下标（`Assembly.vessels` 下标口径）。
     pub vessels: Vec<u32>,
+}
+
+/// 单次级段激活事件遥测（payload_satbus R-6；镜像 [`SeparationEventTelem`]
+/// 形态，TTL 队列快照元素）：主节点首次迁移 Active 时产生。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageActivatedTelem {
+    /// 事件产生物理步的时间戳 [ms]（runtime 由 born_step 权威派生，协议不带步号）。
+    pub born_t_ms: u64,
+    /// 激活的级名（Main 节点 stage 机制名，S 序号全链不变）。
+    pub stage: String,
 }
 
 /// 单次爆炸事件遥测（PLAN_2 结构解体）：一次爆炸 = 一级 destroyed + VFX 触发。
@@ -215,6 +229,22 @@ pub struct StageTelem {
     pub throttle: f64,
     /// `Assembly.vessels` 下标。
     pub vessel_index: u32,
+    /// 逐级 RCS 六轴带符号 bang-bang 电平（payload_satbus R-7；恒 ∈ {−1,0,+1}；
+    /// 真值 = 该轴正负组 get_group_level 之差，符号约定表见架构文档 §2.2；
+    /// 镜像 stages[].throttle 尾焰口径）。serde(default)：旧 slice 反序列化
+    /// 缺省 0（无 puff），新 slice 剥字段旧读方安全忽略。
+    #[serde(default)]
+    pub rcs_rot_x: f64,
+    #[serde(default)]
+    pub rcs_rot_y: f64,
+    #[serde(default)]
+    pub rcs_rot_z: f64,
+    #[serde(default)]
+    pub rcs_lin_x: f64,
+    #[serde(default)]
+    pub rcs_lin_y: f64,
+    #[serde(default)]
+    pub rcs_lin_z: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -369,6 +399,12 @@ impl Slice {
                     fuel: s.fuel,
                     throttle: s.throttle,
                     vessel_index: s.vessel_index,
+                    rcs_rot_x: s.rcs_rot_x,
+                    rcs_rot_y: s.rcs_rot_y,
+                    rcs_rot_z: s.rcs_rot_z,
+                    rcs_lin_x: s.rcs_lin_x,
+                    rcs_lin_y: s.rcs_lin_y,
+                    rcs_lin_z: s.rcs_lin_z,
                 })
                 .collect(),
             attitude: Some(crate::AttitudeTelem {
@@ -410,6 +446,14 @@ impl Slice {
                 .collect(),
             nose_target: self.nose_target.clone(),
             explosion_events: self.explosion_events.iter().map(explosion_to_proto).collect(),
+            stage_activated_events: self
+                .stage_activated_events
+                .iter()
+                .map(|e| crate::StageActivated {
+                    born_t_ms: e.born_t_ms,
+                    stage: e.stage.clone(),
+                })
+                .collect(),
         }
     }
 }

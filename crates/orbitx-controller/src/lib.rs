@@ -22,6 +22,7 @@
 pub mod base;
 pub mod capability;
 pub mod factory;
+pub mod killrot; // INS-OR 本地自测桩（占位实现）；权威实现属 INS-OC，合并时整体替换。
 pub mod rcs;
 pub mod separation;
 pub mod target;

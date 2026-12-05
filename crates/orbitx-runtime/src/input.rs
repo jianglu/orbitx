@@ -13,6 +13,10 @@ pub enum InputCmd {
         roll: f64,
     },
     Separate,
+    /// 抛罩（payload_satbus R-3，inbound oneof kind = 8 占号永不复用）：按
+    /// `is_fairing_shell && !detached` 全局解析目标全抛；无罩瓣 = 零操作
+    /// 零错误（区别于 Separate 的兜底同轴拆级语义）。
+    Jettison,
     SetGravityTurn {
         enabled: bool,
     },

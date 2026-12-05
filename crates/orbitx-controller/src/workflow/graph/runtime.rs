@@ -43,6 +43,12 @@ pub struct GraphWorkFlow {
     /// 按执行序最后写入者胜出（= 真实执行器的写入序）。停机/分离/reset 归零。
     /// 命名避开 trait 方法 `throttle_cmd()`，防读代码时混淆。
     last_throttle: f64,
+    /// 本拍步号（tick 入口自切片锚定；set_active 激活事件产生步口径）。
+    current_step: u64,
+    /// 本拍 RCS 直驱写入注册表（KillRot 不覆盖；`take_rcs_written` 取走清空）。
+    rcs_written: Vec<(usize, RotAxis)>,
+    /// 主节点激活事件 `(stage 机制名, 产生步)`（`take_activated_events` 取走清空）。
+    activated_events: Vec<(String, u64)>,
 }
 
 impl GraphWorkFlow {
@@ -115,6 +121,9 @@ impl GraphWorkFlow {
             halt_latch: None,
             target_mode_sets: 0,
             last_throttle: 0.0,
+            current_step: 0,
+            rcs_written: Vec::new(),
+            activated_events: Vec::new(),
         }
     }
 
@@ -166,6 +175,16 @@ impl GraphWorkFlow {
             return;
         }
         self.main_state.insert(id.to_string(), MainState::Active);
+        // StageActivated（payload_satbus R-6，接口 #3）：主节点首次迁移 Active
+        // 记录 (stage 机制名, 产生步)；once 语义由迁移守卫天然保证（重复
+        // set_active 同节点此臂不再进入）。
+        let stage = match self.index.get(id).map(|&i| &self.ir.nodes[i].body) {
+            Some(NodeBody::Main { stage }) => stage.clone(),
+            _ => String::new(),
+        };
+        if !stage.is_empty() {
+            self.activated_events.push((stage, self.current_step));
+        }
         self.reset_subtree(id);
     }
 
@@ -259,6 +278,8 @@ impl GraphWorkFlow {
         self.target =
             TargetController::new(crate::target::TargetMode::VerticalHold { throttle: 0.0 });
         self.last_throttle = 0.0;
+        self.rcs_written.clear();
+        self.activated_events.clear();
     }
 }
 
@@ -306,6 +327,10 @@ impl WorkFlow for GraphWorkFlow {
 
     fn tick(&mut self, asm: &mut Assembly, slice: &Slice, dt: f64) {
         self.target_mode_sets = 0;
+        // 本拍步号锚定（激活事件产生步口径）+ 直驱注册表每拍重开
+        //（runtime 控制 tick 后经 take_rcs_written 取走，双保险清空）。
+        self.current_step = slice.step_index;
+        self.rcs_written.clear();
         let active: Vec<String> = self
             .main_state
             .iter()
@@ -357,6 +382,21 @@ impl WorkFlow for GraphWorkFlow {
 
     fn nose_target(&self) -> Option<[f64; 3]> {
         self.target.nose_cmd()
+    }
+
+    fn take_rcs_written(&mut self) -> Vec<(usize, RotAxis)> {
+        std::mem::take(&mut self.rcs_written)
+    }
+
+    fn take_activated_events(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.activated_events)
+    }
+
+    /// 分离类输入通道（Separate/Jettison）后的 caps 重建：与图内 Separate
+    /// 驱动分支同语义（caps 重建 + 回显锁存归零——旧锁存属于已抛掉舱段）。
+    fn after_separation(&mut self, asm: &Assembly) {
+        self.caps = ControlCapability::for_primary(asm);
+        self.last_throttle = 0.0;
     }
 }
 
@@ -539,6 +579,16 @@ impl GraphWorkFlow {
                     "bank" => RotAxis::Bank,
                     _ => return,
                 };
+                // 直驱轴登记（接口 #3）：KillRot 同拍跳过该 (vessel, axis)。
+                if let Some(vi) = self
+                    .caps
+                    .rcs_groups
+                    .iter()
+                    .find(|g| g.id == *group)
+                    .map(|g| g.vessel_index)
+                {
+                    self.rcs_written.push((vi, ax));
+                }
                 let mut base = BaseController::new(asm, &self.caps);
                 base.set_rcs(group, ax, *level);
             }

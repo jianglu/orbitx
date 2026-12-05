@@ -72,7 +72,97 @@ impl ThrusterGroup {
     }
 }
 
+/// RCS 喷口 role → 推进器组映射（payload_satbus 契约 v1.4，架构文档 §2.1
+/// role 枚举表一一对应，无新枚举）。
+pub fn rcs_role_to_group(role: orbitx_config::RcsRole) -> ThrusterGroupType {
+    match role {
+        orbitx_config::RcsRole::PitchUp => ThrusterGroupType::AttPitchUp,
+        orbitx_config::RcsRole::PitchDown => ThrusterGroupType::AttPitchDown,
+        orbitx_config::RcsRole::YawLeft => ThrusterGroupType::AttYawLeft,
+        orbitx_config::RcsRole::YawRight => ThrusterGroupType::AttYawRight,
+        orbitx_config::RcsRole::BankLeft => ThrusterGroupType::AttBankLeft,
+        orbitx_config::RcsRole::BankRight => ThrusterGroupType::AttBankRight,
+        orbitx_config::RcsRole::LinXPlus => ThrusterGroupType::AttRight,
+        orbitx_config::RcsRole::LinXMinus => ThrusterGroupType::AttLeft,
+        orbitx_config::RcsRole::LinYPlus => ThrusterGroupType::AttUp,
+        orbitx_config::RcsRole::LinYMinus => ThrusterGroupType::AttDown,
+        orbitx_config::RcsRole::LinZPlus => ThrusterGroupType::AttForward,
+        orbitx_config::RcsRole::LinZMinus => ThrusterGroupType::AttBack,
+    }
+}
+
+/// 按声明构造 RCS（payload_satbus 契约 v1.4，架构文档 §4.8）：
+/// 每项声明 → `Thruster::new(pos, dir, thrust_n, Isp 220 s)` 追加在主推之后，
+/// 再按 `role` 映射 `ThrusterGroupType` 分组——**同组多喷口合法**
+/// （`thruster_indices` 多成员，`max_thrust_sum` = 组内声明推力 Σ）。
+/// `add_default_rcs` 公式注入与 runtime `inject_default_rcs` 派发随 v1.4
+/// 「物理 = 外观单一真相源」用户裁决退役；v1.2 力矩方向修复的布局语义由
+/// 声明 role 语义承载。 ThrusterGroups 建立后 `caps.rcs_groups` 自动投影
+/// （R-7.2 零改动口径）；声明推进器天然吃 vessel 级内罐池（R-8.3 构造成立）。
+pub fn add_declared_rcs(vessel: &mut Vessel, nozzles: &[orbitx_config::RcsThrusterConfig]) {
+    let base_idx = vessel.thrusters.len();
+    let rcs_isp = 220.0;
+    for nz in nozzles {
+        vessel.thrusters.push(Thruster::new(
+            Vec3::new(nz.pos[0], nz.pos[1], nz.pos[2]),
+            Vec3::new(nz.dir[0], nz.dir[1], nz.dir[2]),
+            nz.thrust_n,
+            rcs_isp,
+        ));
+    }
+    // 按 role 分组：12 role 各收集组内下标（空 role 跳过不建组）。
+    let roles = [
+        (
+            orbitx_config::RcsRole::PitchUp,
+            ThrusterGroupType::AttPitchUp,
+        ),
+        (
+            orbitx_config::RcsRole::PitchDown,
+            ThrusterGroupType::AttPitchDown,
+        ),
+        (orbitx_config::RcsRole::YawLeft, ThrusterGroupType::AttYawLeft),
+        (
+            orbitx_config::RcsRole::YawRight,
+            ThrusterGroupType::AttYawRight,
+        ),
+        (orbitx_config::RcsRole::BankLeft, ThrusterGroupType::AttBankLeft),
+        (
+            orbitx_config::RcsRole::BankRight,
+            ThrusterGroupType::AttBankRight,
+        ),
+        (orbitx_config::RcsRole::LinXPlus, ThrusterGroupType::AttRight),
+        (orbitx_config::RcsRole::LinXMinus, ThrusterGroupType::AttLeft),
+        (orbitx_config::RcsRole::LinYPlus, ThrusterGroupType::AttUp),
+        (orbitx_config::RcsRole::LinYMinus, ThrusterGroupType::AttDown),
+        (
+            orbitx_config::RcsRole::LinZPlus,
+            ThrusterGroupType::AttForward,
+        ),
+        (orbitx_config::RcsRole::LinZMinus, ThrusterGroupType::AttBack),
+    ];
+    for (role, group_type) in roles {
+        let mut indices: Vec<usize> = Vec::new();
+        let mut max_thrust_sum = 0.0;
+        for (k, nz) in nozzles.iter().enumerate() {
+            if nz.role == role {
+                indices.push(base_idx + k);
+                max_thrust_sum += nz.thrust_n;
+            }
+        }
+        if !indices.is_empty() {
+            vessel
+                .thruster_groups
+                .push(ThrusterGroup::new(group_type, indices, max_thrust_sum));
+        }
+    }
+}
+
 /// 为 Vessel 创建默认的 12 推进器 RCS 布局。
+///
+/// **已退役（payload_satbus 契约 v1.4，架构文档 §4.8）**：生产链路零调用——
+/// 公式注入随「物理 = 外观单一真相源」用户裁决退役，RCS 改走
+/// [`add_declared_rcs`] 声明构造。本函数仅存历史锚点与存量测试夹具价值
+/// （保留以避免跨分支测试红窗；退役清理随集成期统一进行）。
 ///
 /// 移植自 Orbiter `CreateDefaultAttitudeSet`（`Vessel.cpp:2133`）。
 ///

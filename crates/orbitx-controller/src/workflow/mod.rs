@@ -116,6 +116,22 @@ pub trait WorkFlow: Send {
     fn nose_target(&self) -> Option<[f64; 3]> {
         None
     }
+    /// RCS 直驱写入登记（OC↔OR 冻结接口 #3，payload_satbus R-8）：本拍图内
+    /// RCS 直驱写过的 `(vessel_index, RotAxis)`，每拍取走即清空。KillRot 同拍
+    /// 跳过这些轴（其余轴照写）。线性 phases/steps 工作流恒空。
+    fn take_rcs_written(&mut self) -> Vec<(usize, orbitx_vessel::RotAxis)> {
+        Vec::new()
+    }
+    /// 主节点激活事件（OC↔OR 冻结接口 #3，payload_satbus R-6）：取走即清空，
+    /// 元素 = `(stage 机制名, 产生步 step_index)`；runtime 入 TTL 队列随切片
+    /// 下发（`stage_activated_events`）。线性 phases/steps 工作流恒空。
+    fn take_activated_events(&mut self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    /// 分离类操作（Separate/Jettison 输入通道）后的 caps 重建通知：图编排
+    /// 重建主 caps + 归零油门回显锁存（与图内驱动分支同语义）。线性工作流
+    /// no-op。仅输入通道需要——图内驱动分支已各自重建。
+    fn after_separation(&mut self, _asm: &orbitx_vessel::Assembly) {}
 }
 
 /// Halt 停机动作三开关（`NodeBody::Halt` 激活锁存产物；runtime 按

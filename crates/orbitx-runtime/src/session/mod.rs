@@ -439,12 +439,14 @@ pub fn build_sim_bundle(
         )
     };
     let mut asm = make_assembly(&stages, init, &links);
-    // payload_satbus R-7 默认 RCS 注入（03 §4.8，WB-18）：对 `rcs_max_thrust_n`
-    // 非空级在装配构造后直接 `add_default_rcs`（**不经** `stage_spec_from_config`
-    // ——其保持零改动）。size = 该级几何径向特征尺寸 `max_radius_m` 回退
-    // `radius`（与 Godot 喷口镜像同源，WB-15 对拍口径）；vessels 与 stages
-    // 下标一一对应（Assembly::with_dock_links 构造序）。
-    inject_default_rcs(&mut asm, &stages, &session.rocket.stages);
+    // payload_satbus R-7 声明数据驱动 RCS（03 §4.8 v1.4，WB-18）：对
+    // `rcs_thrusters[]` 非空级在装配构造后按声明构造（每项
+    // `Thruster::new(pos, dir, thrust_n, Isp 220)` + role 映射分组，同组
+    // 多喷口合法；**不经** `stage_spec_from_config`——其保持零改动）。
+    // **v1.4 退役注记**：`add_default_rcs` 公式注入与本处旧
+    // `inject_default_rcs` 派发随「物理 = 外观单一真相源」用户裁决退役。
+    // vessels 与 stages 下标一一对应（Assembly::with_dock_links 构造序）。
+    build_declared_rcs(&mut asm, &session.rocket.stages);
     for v in &mut asm.vessels {
         if v.rdrag.length() < 1e-12 {
             v.rdrag = Vec3::new(1.0, 0.1, 1.0);
@@ -536,30 +538,25 @@ pub fn build_sim_bundle(
     })
 }
 
-/// payload_satbus R-7（03 §4.8 / WB-14/18）：对 `rcs_max_thrust_n` 非空级注入
-/// 默认 12 喷口 RCS（6 旋转每台 max/2 + 6 平移每台 max/6、Isp 220 s、位置由
-/// size 公式化——`add_default_rcs` 布局）。注入后 `caps.rcs_groups` 自动投影
+/// payload_satbus R-7（03 §4.8 v1.4 / WB-14/18）：对 `rcs_thrusters[]` 非空级
+/// **按声明构造** RCS——每喷口 `Thruster::new(pos, dir, thrust_n, Isp 220 s)`，
+/// 按 `role` 映射 `ThrusterGroupType` 分组（同组多喷口合法；见
+/// `orbitx_vessel::add_declared_rcs`）。构造后 `caps.rcs_groups` 自动投影
 /// （build_active_control 在其后构造，零改动口径）；`rcs_enabled` 缺省关
 /// （WorkFlow 臂标志 false / target 模式 R 键关），上升段不耗模块燃料。
-pub(crate) fn inject_default_rcs(
-    asm: &mut Assembly,
-    stage_specs: &[StageSpec],
-    stage_cfgs: &[orbitx_config::StageConfig],
-) {
+/// **v1.4 退役注记**：旧 `inject_default_rcs`（`rcs_max_thrust_n` 标量 →
+/// `add_default_rcs` 公式布局）随「物理 = 外观单一真相源」用户裁决退役。
+pub(crate) fn build_declared_rcs(asm: &mut Assembly, stage_cfgs: &[orbitx_config::StageConfig]) {
     for (i, cfg_stage) in stage_cfgs.iter().enumerate() {
-        let Some(max_thrust) = cfg_stage.rcs_max_thrust_n else {
+        let Some(nozzles) = cfg_stage.rcs_thrusters.as_ref() else {
             continue;
         };
-        let Some(v) = asm.vessels.get_mut(i) else {
+        if nozzles.is_empty() {
             continue;
-        };
-        // size = 该级几何径向特征尺寸：schema 2 `geometry.max_radius_m` 回退
-        // schema 1 `radius`（StageSpec::geometry 统一入口，与底部/海拔同源）。
-        let size = stage_specs
-            .get(i)
-            .map(|s| s.geometry().max_radius_m)
-            .unwrap_or(cfg_stage.radius);
-        orbitx_vessel::add_default_rcs(v, size, max_thrust);
+        }
+        if let Some(v) = asm.vessels.get_mut(i) {
+            orbitx_vessel::add_declared_rcs(v, nozzles);
+        }
     }
 }
 

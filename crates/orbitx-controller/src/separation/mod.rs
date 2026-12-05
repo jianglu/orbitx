@@ -55,5 +55,46 @@ pub fn perform_separate(
     }
 }
 
+/// 抛罩全抛（payload_satbus R-3，OC↔OR 冻结接口 #3）：按
+/// `is_fairing_shell && !detached` 全局解析目标（非按挂载级局部解析），
+/// 逐瓣经其唯一 dock 口 `undock`（读该瓣 `separation_impulse`），返回本轮
+/// 拆走下标。无罩瓣 = 空操作零错误；重复触发天然幂等（已 detached 无目标）。
+pub fn jettison_all(asm: &mut Assembly) -> Vec<usize> {
+    let targets: Vec<(u64, usize)> = asm
+        .vessels
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_fairing_shell && !v.detached)
+        .map(|(vi, v)| (v.id, vi))
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for (id, vi) in targets {
+        // 前序 undock 可能已连带拆走本瓣（连通分量语义），逐瓣复核 detached。
+        if vi >= asm.vessels.len() || asm.vessels[vi].detached {
+            continue;
+        }
+        let Some(port) = asm.vessels[vi]
+            .docks
+            .iter()
+            .position(|d| d.connected_to.is_some())
+        else {
+            continue;
+        };
+        let sep = asm.vessels[vi].separation_impulse;
+        let split = asm.undock(id, port, sep);
+        for s in split {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests;
