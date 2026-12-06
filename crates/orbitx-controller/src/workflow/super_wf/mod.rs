@@ -102,6 +102,21 @@ impl WorkFlow for SuperWorkFlow {
                     advance = true;
                     need_rebuild = !hit.is_empty();
                 }
+                StepDesc::ReleasePayload => {
+                    // v8 星箭分离（用户设计「释放载荷」）：is_payload_unit 全局
+                    // 首个（M3）+ 罩门禁 + 焦点迁移（undock 前切 active）。同
+                    // Jettison 直取 &mut Assembly；caps 重建以命中为条件。
+                    drop(base);
+                    let hit = match crate::separation::release_payload(asm) {
+                        Ok(r) => r,
+                        Err(reason) => {
+                            tracing::warn!("release_payload rejected: {reason}");
+                            Vec::new()
+                        }
+                    };
+                    advance = true;
+                    need_rebuild = !hit.is_empty();
+                }
                 StepDesc::Wait { duration } => {
                     // 等待期间不命令执行器；累计时间到则推进。
                     if self.step_time >= duration {

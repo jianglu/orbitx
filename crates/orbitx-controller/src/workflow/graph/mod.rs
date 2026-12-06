@@ -167,6 +167,18 @@ pub enum ActionDrive {
     /// 级（全局解析）；无罩瓣空操作；幂等（执行层 `once_spent` 锁存 + 已
     /// detached 不再命中）。经 `separation::jettison_all` 执行。
     Jettison,
+    /// v8 星箭分离驱动（用户设计「释放载荷」；oneof 9 同源语义）：单元变体
+    /// 无附加字段。目标 = 装配内首个 `is_payload_unit && !detached` 且有连接
+    /// 口的级（M3 单载荷语义，全局解析）；罩门禁（装配存在未抛罩瓣 → 拒绝，
+    /// visit 层不锁存重入）；幂等（已释放双滤不再命中）。执行 = undock 前切
+    /// `active` 至载荷体（焦点自动迁移）→ `separation::release_payload`。
+    ReleasePayload,
+    /// v8 帆板展开驱动（单元变体无附加字段）：目标 = 全局首个载荷体
+    /// （is_payload_unit；帆板随载荷体）。hold 型——重复发令幂等重放。
+    /// 执行 = 发 solar 事件（TTL 队列 → Slice → GD facade 渐进正播）。
+    SolarDeploy,
+    /// v8 帆板收起驱动（同上，倒播）。
+    SolarRetract,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,6 +200,8 @@ pub struct StagePorts {
     pub flight: bool,
     pub sep: bool,
     pub function: bool,
+    /// v8 分体：该级是载荷体独立级（释放载荷激活出口的目标限制）。
+    pub is_payload_unit: bool,
 }
 
 impl GraphIr {
@@ -416,8 +430,54 @@ fn validate_inner(
                 }
             }
             NodeBody::Drive { spec } => {
-                if outs.keys().any(|(id, _)| *id == n.id.as_str()) {
+                // v8 分体：ReleasePayload 驱动允许恰好一条出边（激活出口 → 载荷
+                // 级 main 卡，用户设计）；其余驱动仍禁出边。出边目标 = main 且
+                // 该级是载荷体（stage_ports 标记在场时强制；无装配信息（编辑器
+                // 纯文本校验路径走 validate.rs 镜像）则仅限 main 形态）。
+                let outs_of_drive: Vec<&str> = outs
+                    .iter()
+                    .filter(|((id, _), _)| *id == n.id.as_str())
+                    .flat_map(|(_, tos)| tos.iter().copied())
+                    .collect();
+                let is_release = matches!(
+                    spec,
+                    DriveSpec::Action(ActionDrive::ReleasePayload)
+                );
+                if !outs_of_drive.is_empty() && !is_release {
                     return Err(SchemaError::Validate(format!("驱动 {} 不能有出边", n.id)));
+                }
+                if outs_of_drive.len() > 1 {
+                    return Err(SchemaError::Validate(format!(
+                        "驱动 {} 激活出口至多一条（实得 {}）",
+                        n.id,
+                        outs_of_drive.len()
+                    )));
+                }
+                for to_id in &outs_of_drive {
+                    let Some(tn) = by_id.get(*to_id) else {
+                        continue;
+                    };
+                    if !matches!(tn.body, NodeBody::Main { .. }) {
+                        return Err(SchemaError::Validate(format!(
+                            "驱动 {} 激活出口只能连接主节点（实得 {}）",
+                            n.id, tn.id
+                        )));
+                    }
+                    if let Some(ports) = stage_ports {
+                        if let Some(sp) = ports.get(&{
+                            match &tn.body {
+                                NodeBody::Main { stage } => stage.clone(),
+                                _ => String::new(),
+                            }
+                        }) {
+                            if !sp.is_payload_unit {
+                                return Err(SchemaError::Validate(format!(
+                                    "驱动 {} 激活出口只能连接载荷体级段（{} 非载荷体）",
+                                    n.id, tn.id
+                                )));
+                            }
+                        }
+                    }
                 }
                 let dom = domain.get(n.id.as_str()).copied().ok_or_else(|| {
                     SchemaError::Validate(format!("驱动 {} 未挂到主节点口下", n.id))
@@ -758,12 +818,20 @@ fn reachable_from_main(id: &str, edges: &[GraphEdge], by_id: &HashMap<&str, &Gra
 }
 
 fn check_port_name(body: &NodeBody, port: &str, id: &str) -> Result<(), SchemaError> {
+    // v8 分体：ReleasePayload 驱动允许恰好一个出边口 "out"（激活出口 → 载荷级
+    // main 卡；用户设计「释放载荷能力有激活出口节点」）——域校验另在 Drive 臂。
+    let is_release_drive = matches!(
+        body,
+        NodeBody::Drive {
+            spec: DriveSpec::Action(ActionDrive::ReleasePayload),
+        }
+    );
     let ok = match body {
         NodeBody::Ignite | NodeBody::Delay { .. } | NodeBody::Halt { .. } => port == "out",
         NodeBody::Main { .. } => matches!(port, "flight" | "sep" | "function"),
         NodeBody::Condition { .. } => matches!(port, "true" | "false"),
         NodeBody::Activate { .. } => port == "next",
-        NodeBody::Drive { .. } => false,
+        NodeBody::Drive { .. } => is_release_drive && port == "out",
     };
     if ok {
         Ok(())
@@ -856,7 +924,15 @@ fn check_drive_domain(dom: PortDomain, spec: &DriveSpec, id: &str) -> Result<(),
     match dom {
         PortDomain::Function => match spec {
             DriveSpec::Action(ActionDrive::Jettison) => Ok(()),
-            _ => bad(format!("功能口只接受「抛罩」驱动器 {id}")),
+            // v8 分体：释放载荷驱动同挂功能口（与抛罩同为舱域能力出口；
+            // 目标解析全局，与挂载级无关）。
+            DriveSpec::Action(ActionDrive::ReleasePayload) => Ok(()),
+            // v8 帆板展开/收起：同功能口（载荷体显式能力）。
+            DriveSpec::Action(ActionDrive::SolarDeploy) => Ok(()),
+            DriveSpec::Action(ActionDrive::SolarRetract) => Ok(()),
+            _ => bad(format!(
+                "功能口只接受「抛罩/释放载荷/帆板展开/收起」驱动器 {id}"
+            )),
         },
         PortDomain::Sep => match spec {
             DriveSpec::Action(ActionDrive::Separate { .. }) => Ok(()),
@@ -868,6 +944,13 @@ fn check_drive_domain(dom: PortDomain, spec: &DriveSpec, id: &str) -> Result<(),
             }
             DriveSpec::Action(ActionDrive::Jettison) => {
                 bad(format!("抛罩驱动器请挂级段功能口 {id}"))
+            }
+            DriveSpec::Action(ActionDrive::ReleasePayload) => {
+                bad(format!("释放载荷驱动器请挂级段功能口 {id}"))
+            }
+            DriveSpec::Action(ActionDrive::SolarDeploy)
+            | DriveSpec::Action(ActionDrive::SolarRetract) => {
+                bad(format!("帆板驱动器请挂级段功能口 {id}"))
             }
             _ => Ok(()),
         },
@@ -890,6 +973,14 @@ pub fn stage_ports_from_assembly(asm: &orbitx_vessel::Assembly) -> HashMap<Strin
         .vessels
         .iter()
         .any(|v| v.is_fairing_shell && !v.detached);
+    // v8 分体：装配含已挂接载荷体（is_payload_unit && !detached 且有连接口）→
+    // 所有级 function:true（释放载荷驱动挂载口面表达；目标解析全局 M3）。已
+    // 释放（无连接口）→ function 随载荷缺席收 false（幂等重入无挂载面）。
+    let has_releasable_payload = asm.vessels.iter().any(|v| {
+        v.is_payload_unit
+            && !v.detached
+            && v.docks.iter().any(|d| d.connected_to.is_some())
+    });
     let mut map = HashMap::new();
     for v in &asm.vessels {
         let sep = caps
@@ -901,7 +992,8 @@ pub fn stage_ports_from_assembly(asm: &orbitx_vessel::Assembly) -> HashMap<Strin
             StagePorts {
                 flight: true,
                 sep,
-                function: has_jettisonable_shells,
+                function: has_jettisonable_shells || has_releasable_payload,
+                is_payload_unit: v.is_payload_unit && !v.detached,
             },
         );
     }

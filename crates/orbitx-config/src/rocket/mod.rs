@@ -254,6 +254,12 @@ pub struct StageConfig {
     /// 缺省 false = 普通级（旧档兼容零回归）。导出端罩瓣合成级恒 true。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}；payload_satbus v8 键面）。消费方：
+    /// ① `release_payload` 目标解析（is_payload_unit && !detached 全局首个）；
+    /// ② 焦点迁移（释放后 active 切载荷）；③ 工作流能力投影。缺省 false。
+    /// 导出端载荷体合成级恒 true。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_payload_unit: bool,
 }
 
 /// 级蒙皮热涂层参数（投影端按级内零件面积加权聚合；空间热平衡用）。

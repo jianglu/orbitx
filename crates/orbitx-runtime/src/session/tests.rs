@@ -588,6 +588,189 @@ fn core_with_three_boosters() -> (Vec<StageSpec>, Vec<(usize, usize, usize, usiz
 }
 
 #[test]
+/// v8 分体目标域正交：Separate（空格）不得拆罩瓣——罩瓣分离专属 Jettison
+/// 通道（用户裁决 2026-12-07：手动控制空格不应能控制整流罩释放）。
+#[test]
+fn separate_does_not_detach_fairing_shells() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort, StageSpec};
+
+    // S1(芯) ← S2(舱段体) ← P1(载荷体) + F1/F2 径向挂 S2（v8 bay_and_payload 同构）。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![mk("S1", false, false), s2, mk("P1", true, false), mk("F1", false, true), mk("F2", false, true)];
+    let links = vec![(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+    let fairing_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell)
+        .filter(|v| v.detached)
+        .count();
+    assert_eq!(
+        fairing_detached, 0,
+        "Separate 不得拆罩瓣（目标域正交）"
+    );
+}
+
+#[test]
+fn separate_coaxial_fallback_skips_fairing_docks_user_topology() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    // 用户实测拓扑（2026-12-06 sc_cache）：S1 底级同时挂罩瓣径向口与轴向
+    // 延续口，且**罩瓣口排在前面**（dock_links：S1:0↔F1、S1:1↔F2、
+    // S1:2↔P1）——无分离器（v8 勘误），舱段体跟对 S1。空格（无侧挂叶
+    // 退化同轴底级）必须走非罩瓣延续口（S1↔P1），不得顺序命中罩瓣口。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let dock = || DockPort::with_rot(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    // 罩瓣口在前的 dock 序（S1: port0↔F1、port1↔F2、port2↔P1）
+    let mut s1 = mk("S1", false, false);
+    s1.docks = Some((0..3).map(|_| dock()).collect());
+    let mut p1 = mk("P1", true, false);
+    p1.docks = Some(vec![dock()]);
+    let mut f1 = mk("F1", false, true);
+    f1.docks = Some(vec![dock()]);
+    let mut f2 = mk("F2", false, true);
+    f2.docks = Some(vec![dock()]);
+    let stages = vec![s1, p1, f1, f2];
+    let links = vec![(0, 0, 2, 0), (0, 1, 3, 0), (0, 2, 1, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+
+    // v8 分体语义（用户裁定 2026-12-06「单级+载荷舱空格必须零动作」）：
+    // 载荷体/罩瓣是模块内部结构，不构成级间分离点——S1↔P1 分界不可被
+    // 手动 Separate 触及（载荷释放走 release_payload 专属通道）。全船
+    // 零 detached、主控不变、链路原样。
+    let any_detached = asm.vessels.iter().filter(|v| v.detached).count();
+    assert_eq!(any_detached, 0, "单级+载荷舱空格必须零动作（全船零分离）");
+    assert_eq!(asm.active, 0, "主控不得迁移");
+    for (vi, vname) in [(0usize, "S1"), (1, "P1"), (2, "F1"), (3, "F2")] {
+        assert!(
+            asm.vessels[vi].docks[0].connected_to.is_some(),
+            "{} 的 dock 链不得被切断",
+            vname
+        );
+    }
+}
+
+#[test]
+fn separate_coaxial_still_works_on_real_stage_boundary() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    // 真实级间边界（芯级↔二级 + 顶挂载荷体 + 径向罩瓣）：空格 = 同轴底级
+    // 分离（S1 拆走），载荷/罩瓣不动——回归守卫（勿把正常多级火箭的
+    // 级间分离也禁掉）。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let dock = || {
+        DockPort::with_rot(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+    };
+    let mut s1 = mk("S1", false, false);
+    s1.docks = Some(vec![dock()]);
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some(vec![dock(), dock()]);
+    let mut p1 = mk("P1", true, false);
+    p1.docks = Some(vec![dock()]);
+    let mut f1 = mk("F1", false, true);
+    f1.docks = Some(vec![dock()]);
+    let stages = vec![s1, s2, p1, f1];
+    let links = vec![(0, 0, 1, 0), (1, 1, 2, 0), (1, 0, 3, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+
+    assert!(asm.vessels[0].detached, "S1 底级应被同轴分离拆走");
+    assert!(!asm.vessels[1].detached && !asm.vessels[2].detached, "二级与载荷体保留");
+    assert!(!asm.vessels[3].detached, "罩瓣不随手动分离（Jettison 专属）");
+    assert_eq!(asm.active, 1, "主控切到二级");
+}
+
 fn separate_drops_all_strap_on_leaves_in_one_command() {
     use crate::session::ActiveControl;
     use orbitx_controller::capability::ControlCapability;
@@ -1639,6 +1822,148 @@ fn set_attitude_nose_dispatch_and_slice_passthrough() {
         }
     }
     assert!(saw_empty, "切换后应有切片下发");
+}
+
+// ── v8 载荷舱分体端到端（真实 toml 键面 → config → spec → vessel → 命令域）──
+// 用户裁决 2026-12-07：手动空格（Separate）不得控制整流罩释放——罩瓣分离专属
+// Jettison 通道；载荷体释放专属 ReleasePayload 通道（罩门禁+焦点迁移）。
+
+#[test]
+fn v8_cache_rocket_three_command_domain_e2e() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{stage_spec_from_config, Assembly};
+
+    // 键面 = sc_cache 真实导出形态（bay_split checker 同构装配五级）
+    let toml = r#"
+schema = 2
+name = "v8bay"
+class = "v8bay"
+[[stages]]
+name = "S1"
+dry_mass = 6000.0
+length = 10.0
+radius = 1.675
+separation_impulse = 2.0
+[[stages]]
+name = "S2"
+dry_mass = 120.0
+length = 0.7
+radius = 1.6
+separation_impulse = 2.0
+# 底口(0)+顶口(P1)+两径向口(F1/F2)——dock_links 引用越界口会被静默弃链
+[[stages.docks]]
+pos = [0.0, -0.35, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [0.0, 0.35, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [1.5, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [-1.5, 0.0, 0.0]
+dir = [-1.0, 0.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2108.5664
+length = 4.2
+radius = 1.17
+separation_impulse = 35.14
+is_payload_unit = true
+[[stages]]
+name = "F1"
+dry_mass = 1005.4
+length = 10.35
+radius = 2.1
+separation_impulse = 5.43
+is_fairing_shell = true
+[[stages]]
+name = "F2"
+dry_mass = 1005.4
+length = 10.35
+radius = 2.1
+separation_impulse = 5.43
+is_fairing_shell = true
+[[dock_links]]
+stage = 0
+port = 1
+remote_stage = 1
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 1
+remote_stage = 2
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 2
+remote_stage = 3
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 3
+remote_stage = 4
+remote_port = 0
+"#;
+    let cfg = RocketConfig::from_toml_str(toml).expect("v8 键面解析");
+    // 真链路：serde → StageConfig → StageSpec → Vessel（is_payload_unit 随链落位）
+    let specs: Vec<_> = cfg.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = Assembly::with_dock_links(&specs, StateVectors::default(), &{
+        let links: Vec<(usize, usize, usize, usize)> = cfg
+            .dock_links
+            .as_ref()
+            .expect("dock_links")
+            .iter()
+            .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+            .collect();
+        links
+    });
+    assert!(asm.vessels[2].is_payload_unit, "P1 身份随真链路落位");
+    assert!(asm.vessels[3].is_fairing_shell && asm.vessels[4].is_fairing_shell);
+
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+
+    // ① Separate（空格）：罩瓣零 detached（目标域正交，用户裁决）
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+    let fs_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && v.detached)
+        .count();
+    assert_eq!(fs_detached, 0, "空格不得拆罩瓣");
+
+    // ② Jettison：罩瓣全抛
+    control.apply_input(&mut asm, crate::input::InputCmd::Jettison);
+    let fs_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && v.detached)
+        .count();
+    assert_eq!(fs_detached, 2, "Jettison 全抛两瓣");
+    let _ = asm.take_pending_separations();
+
+    // ③ ReleasePayload：门禁放行 → 焦点切载荷体 + undock
+    control.apply_input(&mut asm, crate::input::InputCmd::ReleasePayload);
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("P1 存在");
+    assert!(!asm.vessels[p_idx].detached, "载荷体保活");
+    assert_eq!(asm.active, p_idx, "焦点自动切载荷");
+
+    // ④ 幂等：再发 Ok 空操作（载荷体已无连接口）
+    control.apply_input(&mut asm, crate::input::InputCmd::ReleasePayload);
+    assert_eq!(asm.active, p_idx, "焦点保持载荷");
 }
 
 // ── payload_satbus（INS-OR）：StageConfig 两键 / RCS 注入 / 同件投影 ──

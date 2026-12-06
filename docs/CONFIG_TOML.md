@@ -109,6 +109,7 @@ API：`RocketConfig::from_toml_str` / `to_toml_string` / `from_file` / `to_file`
 | `thermal` | 表 | 否 | — | 运行时默认涂层 | 级蒙皮热涂层（空间热平衡，schema 2 不变）：`solar_absorptivity` / `emissivity` / `areal_heat_capacity_j_m2k`，投影端按级内零件面积加权聚合（整流罩遮蔽罩内载荷）；见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §3 |
 | `rcs_max_thrust_n` | float? | 否 | N | 缺省省略（= 无 RCS） | 级默认 RCS 布局总推力（payload_satbus 契约，additive 可选）：非缺省时 runtime 装配后对该级调 `add_default_rcs(vessel, size, max_thrust)`——6 旋转每台 max/2 + 6 平移每台 max/6、Isp 220 s 固定、位置由 size 公式化；`size` = 该级 `geometry.max_radius_m` 回退 `radius`（与 Godot 喷口镜像同源）。注入不经 `stage_spec_from_config`；注入后 `caps.rcs_groups` 自动投影；受 `rcs_enabled` 门控（缺省关，不误耗燃料） |
 | `is_fairing_shell` | bool | 否 | — | `false` | 该级是罩瓣级（payload_satbus 契约，true 才写出）：消费方 = 结构遮蔽判定（[`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §2.5）/ 功能口投影 / `jettison_all` 目标解析 |
+| `is_payload_unit` | bool | 否 | — | `false` | 该级是载荷体级（payload_satbus v8 分体契约，true 才写出）：消费方 = 释放载荷目标解析（`release_payload` M3 首个）/ 焦点迁移 ∧ RCS 激活翻沿（M7）/ 帆板驱动目标（全局首个）/ 功能口投影（v1.5 ∨ 罩瓣）/ 独立体身份（对接 P1.4c 预留）；导出端由 `PayloadUnit` 分体声明（`unit_id`）扩拆投影 |
 | `cd_mach` | `[[mach, cd], …]` | 否 | — | 运行时默认火箭表 | 轴向阻力 Cd(M) 查表；有表或 `lifting_surfaces` 时走火箭气动路径（见 [`AERO.md`](AERO.md)） |
 | `cn_alpha` | float? | 否 | 1/rad | 运行时 `2.0` | 势流小迎角斜率；力见 [`AERO.md`](AERO.md) |
 | `lifting_surfaces` | `LiftingSurfaceConfig[]` | 否 | — | `[]` | 升力面；`[[stages.lifting_surfaces]]` |
@@ -749,6 +750,7 @@ point = "Booster-sep-0"
 | `rcs` | `group`, `axis`, `level` | 设指定 rcs 组；`axis ∈ {pitch, yaw, bank}` |
 | `separate` | `point` | 执行分离点；分离后工作流自动重建主 caps |
 | `jettison` | （无） | 抛罩（payload_satbus R-3）：全抛装配内全部 `is_fairing_shell && !detached` 罩瓣级；无罩瓣 = 零操作零错误；重复触发幂等（图驱动层另有 once 锁存）；无 stage 绑定 = 全局解析 |
+| `release_payload` | （无） | 释放载荷（payload_satbus v8）：undock 装配内首个 `is_payload_unit && !detached` 且有连接口的级（M3 单载荷语义）；罩门禁——装配存在未抛罩瓣 → 拒绝（warn 后空推进）；undock 前切 `active` 焦点迁移；命中才重建 caps。**无线性 `solar_*` step**（帆板仅图 IR ActionDrive，hold 型） |
 | `wait` | `duration` | 等待 `duration` 秒后推进（`duration ≥ 0`） |
 
 `group` / `point` 的 id 由 `ControlCapability` 从 `Assembly` 自动派生（`{vessel}` / `{vessel}-tvc` /

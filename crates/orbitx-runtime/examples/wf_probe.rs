@@ -201,6 +201,9 @@ fn main() {
     let pad_dir = start_pos.unit();
     let mut next_report = 0.0_f64;
     let mut halted_printed = false;
+    // v8 事件观测去重（TTL 窗口内每片重发，同事件只打一行）。
+    let mut seen_solar: std::collections::HashSet<(u64, String)> = Default::default();
+    let mut seen_sep: std::collections::HashSet<(u64, String)> = Default::default();
     let mut terminated = false;
 
     loop {
@@ -229,6 +232,28 @@ fn main() {
         if slice.sim_t as f64 / 1000.0 >= next_report {
             next_report += args.every;
             report_line(&sim, &slice, &pad_dir);
+        }
+        // v8 分体事件观测：帆板（deploy/retract）+ 级段激活（载荷级 main）。
+        for ev in &slice.solar_events {
+            if seen_solar.insert((ev.born_t_ms, ev.stage.clone())) {
+                println!(
+                    "    [solar] t={:.1}s born={:.1}s stage={} deploy={}",
+                    sim_t,
+                    ev.born_t_ms as f64 / 1000.0,
+                    ev.stage,
+                    ev.deploy
+                );
+            }
+        }
+        for ev in &slice.stage_activated_events {
+            if seen_sep.insert((ev.born_t_ms, ev.stage.clone())) {
+                println!(
+                    "    [activated] t={:.1}s born={:.1}s stage={}",
+                    sim_t,
+                    ev.born_t_ms as f64 / 1000.0,
+                    ev.stage
+                );
+            }
         }
 
         // 图内 halt（WorkFlow 图停机指令）首次锁存。
@@ -315,6 +340,11 @@ fn stages_thrust(slice: &Slice) -> (bool, f64) {
 fn report_line(sim: &SimBundle, slice: &Slice, pad_dir: &Vec3) {
     let pos = slice.focus.pos;
     let vel = slice.focus.vel;
+    if std::env::var("WF_GEO_DEBUG").is_ok() {
+        let (la, lo) = orbitx_vessel::geocentric_lat_lon_deg_orient(
+            Vec3::new(pos[0], pos[1], pos[2]), sim.asm.planet_orientation.rot);
+        println!("    [geo] t={:.1}s lat={:.3} lon={:.3}", slice.sim_t as f64 / 1000.0, la, lo);
+    }
     let p = Vec3::new(pos[0], pos[1], pos[2]);
     let v = Vec3::new(vel[0], vel[1], vel[2]);
     let r = p.length().max(1e-9);
@@ -344,6 +374,25 @@ fn report_line(sim: &SimBundle, slice: &Slice, pad_dir: &Vec3) {
         slice.focus.thrust / 1000.0,
         slice.focus.roll.to_degrees(),
     );
+    if std::env::var("WF_LOAD_DEBUG").is_ok() {
+        println!("    [diag] t={:.1}s load={:.2}g q={:.0}Pa tip={:.2}gamma={:.2}",
+            slice.sim_t as f64 / 1000.0, slice.focus.env.load_factor,
+            slice.focus.env.dynamic_pressure,
+            slice.focus.tip.to_degrees(),
+            (slice.focus.v_vert / slice.focus.speed.max(1e-6)).asin().to_degrees());
+        if std::env::var("WF_GRAPH_DEBUG").is_ok() {
+            if let Some(wf) = sim.control.halt_action() {} }
+        for (i, v) in sim.asm.vessels.iter().enumerate() {
+            if let Some(lim) = &v.structural {
+                println!("    [diagv] t={:.1}s [{}] {} load={:.2}g lim={:.1} temp={:.0} tlim={:.0} q={:.0} qlim={:.0} det={}",
+                    slice.sim_t as f64 / 1000.0, i, v.name,
+                    v.diagnostics.load_factor, lim.max_load_accel_mps2,
+                    v.skin_temp_k, lim.max_temp_k,
+                    v.diagnostics.dynamic_pressure, lim.max_dynamic_pressure_pa,
+                    v.detached);
+            }
+        }
+    }
     // 诊断：体 +Y 与径向夹角（与 focus.tip 对照；rot 行主序，列 1 = 体 +Y）
     let r = slice.focus.rot;
     if r.len() == 9 && (slice.sim_t as f64 / 1000.0) < 3.0 {

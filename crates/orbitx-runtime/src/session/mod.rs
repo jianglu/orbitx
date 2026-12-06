@@ -85,6 +85,8 @@ pub struct SimBundle {
     /// payload_satbus R-6：StageActivated 事件 TTL 队列（镜像 separations 模式；
     /// 挂 SimBundle——Reset 重建装配时随会话自然作废，无需显式 clear）。
     pub activated: crate::runtime::activated_queue::ActivatedQueue,
+    /// v8 帆板事件 TTL 队列（镜像 activated 模式；随会话作废）。
+    pub solar: crate::runtime::solar_queue::SolarQueue,
     /// payload_satbus R-8：KillRot 跨步状态（armed/退出；OC killrot 模块，
     /// runtime tick 挂接：控制 tick → take_rcs_written → killrot tick）。
     pub killrot: orbitx_controller::killrot::KillRotState,
@@ -148,6 +150,14 @@ impl ActiveControl {
     pub fn take_activated_events(&mut self) -> Vec<(String, u64)> {
         match self {
             Self::WorkFlow { wf, .. } => wf.take_activated_events(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// v8 帆板事件取走（solar ActionDrive hold 型重入；Manual/Base 恒空）。
+    pub fn take_solar_events(&mut self) -> Vec<(String, bool, u64)> {
+        match self {
+            Self::WorkFlow { wf, .. } => wf.take_solar_events(),
             _ => Vec::new(),
         }
     }
@@ -242,6 +252,20 @@ impl ActiveControl {
                         self.notify_separation(asm);
                     }
                 }
+                InputCmd::ReleasePayload => {
+                    // v8 星箭分离（用户设计「释放载荷」）：载荷体 undock + 焦点
+                    // 自动切载荷（undock 前切 active）。罩门禁拒绝 = 无操作
+                    //（GD UI 置灰为第一道；此为执行端把门）。分离后重建 caps。
+                    match orbitx_controller::separation::release_payload(asm) {
+                        Ok(released) if !released.is_empty() => {
+                            self.notify_separation(asm);
+                        }
+                        Ok(_) => {}
+                        Err(reason) => {
+                            tracing::warn!("release_payload rejected: {reason}");
+                        }
+                    }
+                }
                 InputCmd::SetAttitudeNose {
                     azimuth,
                     elevation,
@@ -268,6 +292,18 @@ impl ActiveControl {
                         let jettisoned = orbitx_controller::separation::jettison_all(asm);
                         if !jettisoned.is_empty() {
                             self.notify_separation(asm);
+                        }
+                    }
+                    InputCmd::ReleasePayload => {
+                        // v8（工作流控制态生效；图驱动器为阶段 3，命令通道先行）
+                        match orbitx_controller::separation::release_payload(asm) {
+                            Ok(released) if !released.is_empty() => {
+                                self.notify_separation(asm);
+                            }
+                            Ok(_) => {}
+                            Err(reason) => {
+                                tracing::warn!("release_payload rejected: {reason}");
+                            }
                         }
                     }
                     InputCmd::SetRcsEnabled { enabled } => {
@@ -511,6 +547,7 @@ pub fn build_sim_bundle(
         asm,
         structural: Default::default(),
         activated: crate::runtime::activated_queue::ActivatedQueue::new(),
+        solar: crate::runtime::solar_queue::SolarQueue::default(),
         killrot: Default::default(),
         control,
         world: World::new(

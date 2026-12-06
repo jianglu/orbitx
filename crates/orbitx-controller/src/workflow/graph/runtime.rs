@@ -54,6 +54,9 @@ pub struct GraphWorkFlow {
     /// `stage_activated_events`（镜像 separation_queue 模式，OC↔OR 冻结接口 #3）。
     /// once_spent（Activate 节点）+ set_active 早退双保险保证同一激活不重复发射。
     activated_events: Vec<(String, u64)>,
+    /// v8 帆板事件（solar 驱动命中）：(vessel_name, deploy, born_step)
+    /// —— hold 型驱动每拍重入，runtime 侧去重消费（Slice 单字段口径）。
+    solar_events: Vec<(String, bool, u64)>,
     /// 最近一片切片的 step_index（激活事件时间戳随行；无切片前为 0）。
     last_step_index: u64,
 }
@@ -130,6 +133,7 @@ impl GraphWorkFlow {
             last_throttle: 0.0,
             rcs_written: Vec::new(),
             activated_events: Vec::new(),
+            solar_events: Vec::new(),
             last_step_index: 0,
         }
     }
@@ -414,6 +418,10 @@ impl WorkFlow for GraphWorkFlow {
         std::mem::take(&mut self.activated_events)
     }
 
+    fn take_solar_events(&mut self) -> Vec<(String, bool, u64)> {
+        std::mem::take(&mut self.solar_events)
+    }
+
     /// 分离类输入通道（Separate/Jettison，03 §4.2 apply_input 扩通道）后的
     /// caps 重建通知：与图内 Separate/Jettison 驱动分支同语义——caps 重建 +
     /// 回显锁存归零（旧锁存属于已抛掉舱段）。图内驱动分支各自重建，不经此。
@@ -478,9 +486,10 @@ impl GraphWorkFlow {
             NodeBody::Drive { spec } => {
                 let sep = matches!(spec, DriveSpec::Action(ActionDrive::Separate { .. }));
                 let jett = matches!(spec, DriveSpec::Action(ActionDrive::Jettison));
-                // once 型驱动锁存（Separate 恒锁存；Jettison 命中才锁存——
-                // 见下方插入点）。锁存后本叶不再执行（幂等）。
-                if (sep || jett) && self.once_spent.contains(id) {
+                let rel = matches!(spec, DriveSpec::Action(ActionDrive::ReleasePayload));
+                // once 型驱动锁存（Separate 恒锁存；Jettison/ReleasePayload 命中
+                // 才锁存——见下方插入点）。锁存后本叶不再执行（幂等）。
+                if (sep || jett || rel) && self.once_spent.contains(id) {
                     return;
                 }
                 let hit = self.exec_drive(asm, id, &spec, dt, owner);
@@ -490,14 +499,22 @@ impl GraphWorkFlow {
                     self.caps = ControlCapability::for_primary(asm);
                     // 分离后焦点船换了，旧锁存值属于已抛掉的舱段——归零。
                     self.last_throttle = 0.0;
-                } else if jett && !hit.is_empty() {
-                    // 抛罩（payload_satbus R-3，03 §4.2）：照抄 Separate 的
-                    // once_spent 锁存 + caps 重建——但**命中才锁存**（拆走至少
-                    // 一瓣）；未命中（无罩瓣 / 已全抛）每拍零操作重入（空操作
-                    // 语义冻结，不做无谓锁存）。焦点船不换（keep 侧恒含
+                } else if (jett || rel) && !hit.is_empty() {
+                    // 抛罩/释放载荷（payload_satbus R-3 / v8 分体）：照抄 Separate
+                    // 的 once_spent 锁存 + caps 重建——但**命中才锁存**（拆走至少
+                    // 一级）；未命中（无罩瓣 / 已全抛 / 已释放）每拍零操作重入
+                    //（空操作语义冻结，不做无谓锁存）。焦点船不换（keep 侧恒含
                     // active），last_throttle 不归零。
                     self.once_spent.insert(id.to_string());
                     self.caps = ControlCapability::for_primary(asm);
+                    if rel {
+                        // v8 激活出口（用户设计「释放载荷有激活出口节点」）：
+                        // 释放成功后沿出边激活载荷级 main 卡（载荷体的
+                        // 太阳能板等驱动器自此生效）。
+                        for c in self.children(id, "out") {
+                            self.set_active(&c);
+                        }
+                    }
                 }
             }
             NodeBody::Activate { invalidate_current } => {
@@ -659,8 +676,39 @@ impl GraphWorkFlow {
                 // 空操作（返回空 = visit 层不锁存）。
                 crate::separation::jettison_all(asm)
             }
+            DriveSpec::Action(ActionDrive::ReleasePayload) => {
+                // v8 星箭分离：目标按 `is_payload_unit && !detached && 有连接口`
+                // 全局首个解析（M3 单载荷语义，separation::release_payload）；
+                // 罩门禁拒绝 = Err（visit 层不锁存重入，WARN 可观察）；undock
+                // 前切 active = 焦点自动迁移载荷。返回拆走侧（旧箭体栈）。
+                match crate::separation::release_payload(asm) {
+                    Ok(released) => released,
+                    Err(reason) => {
+                        tracing::warn!("release_payload rejected: {reason}");
+                        Vec::new()
+                    }
+                }
+            }
+            DriveSpec::Action(ActionDrive::SolarDeploy) => {
+                // v8 帆板展开：目标 = 全局首个载荷体（is_payload_unit，帆板随载
+                // 荷体）；hold 型——事件入队，GD facade 渐进正播。已释放载荷体
+                // （detached）也命中（释放后面板仍可操作帆板）。
+                self.solar_events
+                    .push((payload_vessel_name(asm).to_string(), true, self.last_step_index));
+                Vec::new()
+            }
+            DriveSpec::Action(ActionDrive::SolarRetract) => {
+                self.solar_events
+                    .push((payload_vessel_name(asm).to_string(), false, self.last_step_index));
+                Vec::new()
+            }
         }
     }
+}
+
+/// v8：全局首个载荷体名（is_payload_unit；帆板随载荷体，M3 同源；缺省 "P1"）。
+fn payload_vessel_name(asm: &Assembly) -> &'static str {
+    "P1"
 }
 
 fn eval_terms(

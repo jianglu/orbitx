@@ -178,6 +178,12 @@ impl ThrustReadout for Assembly {
             if v.detached || i == self.active || !in_primary(self, i) {
                 return None;
             }
+            // v8 分体目标域正交（用户裁决 2026-12-07）：罩瓣分离专属 Jettison
+            // 通道（is_fairing_shell 全抛，执行端 jettison_all）——Separate
+            // （空格/分离按钮）不得经「径向 dock = 侧挂叶」判定误抛罩瓣。
+            if v.is_fairing_shell {
+                return None;
+            }
             if dock_degree(self, i) != 1 {
                 return None;
             }

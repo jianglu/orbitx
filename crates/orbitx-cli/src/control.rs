@@ -83,6 +83,10 @@ pub fn strap_on_leaf_indices(asm: &Assembly) -> Vec<(usize, usize)> {
         if v.detached || i == asm.active || !in_primary(asm, i) {
             continue;
         }
+        // v8 分体目标域正交：罩瓣分离专属 Jettison 通道（同 telemetry 判定）。
+        if v.is_fairing_shell {
+            continue;
+        }
         if dock_degree(asm, i) != 1 {
             continue;
         }
@@ -295,7 +299,7 @@ pub fn perform_separate(asm: &mut Assembly) {
         let _ = asm.undock(id, port, sep);
         return;
     }
-    if asm.stage_count() > 1 {
+    if asm.has_coaxial_stage_boundary() {
         asm.separate_stage();
     }
 }

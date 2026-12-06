@@ -86,6 +86,9 @@ pub struct Slice {
     /// 去重）。additive 可选：旧 slice JSON 缺本键 → serde default 命中空 Vec。
     #[serde(default)]
     pub stage_activated_events: Vec<StageActivatedTelem>,
+    /// v8 帆板事件（TTL 快照；serde default 空 = 旧 runtime 零回归）。
+    #[serde(default)]
+    pub solar_events: Vec<SolarEventTelem>,
 }
 
 /// 单次级段激活事件遥测（TTL 队列快照元素，`payload_satbus` R-6；镜像
@@ -106,6 +109,17 @@ pub struct SeparationEventTelem {
     pub born_t_ms: u64,
     /// 被拆走的 vessel 下标（`Assembly.vessels` 下标口径）。
     pub vessels: Vec<u32>,
+}
+
+/// v8 帆板事件遥测（solar 驱动命中；TTL 快照元素，GD facade 渐进播放权威通道）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SolarEventTelem {
+    /// 事件产生物理步的时间戳 [ms]（born_step 权威派生）。
+    pub born_t_ms: u64,
+    /// 目标级名（stage 机制名，S/P 序号全链不变；与 StageActivatedTelem.stage 同口径）。
+    pub stage: String,
+    /// true = 展开（正播）/ false = 收起（倒播）。
+    pub deploy: bool,
 }
 
 /// 单次爆炸事件遥测（PLAN_2 结构解体）：一次爆炸 = 一级 destroyed + VFX 触发。
@@ -231,6 +245,11 @@ pub struct StageTelem {
     pub throttle: f64,
     /// `Assembly.vessels` 下标。
     pub vessel_index: u32,
+    /// v8 分体：该级是载荷体独立级（P{n}）。消费方：GD 释放识别（detached 翻沿
+    /// ∧ is_payload_unit → 焦点/RCS 派生）/ 载荷舱面板态 / 任务侧。additive：
+    /// serde default false = 普通级（旧 runtime 零回归）。
+    #[serde(default)]
+    pub is_payload_unit: bool,
     /// 逐 vessel RCS 轴电平（`payload_satbus` R-7，带符号 bang-bang，恒 ∈
     /// {−1, 0, +1}）：真值 = 该轴正负组 `get_group_level` 之差。符号约定表
     /// 冻结于 03 §2.2（+1 点亮正组：rot_x→AttBankRight / rot_y→AttPitchUp /
@@ -403,6 +422,7 @@ impl Slice {
                     fuel: s.fuel,
                     throttle: s.throttle,
                     vessel_index: s.vessel_index,
+                    is_payload_unit: s.is_payload_unit,
                     rcs_rot_x: s.rcs_rot_x,
                     rcs_rot_y: s.rcs_rot_y,
                     rcs_rot_z: s.rcs_rot_z,
@@ -456,6 +476,15 @@ impl Slice {
                 .map(|e| crate::StageActivated {
                     born_t_ms: e.born_t_ms,
                     stage: e.stage.clone(),
+                })
+                .collect(),
+            solar_events: self
+                .solar_events
+                .iter()
+                .map(|e| crate::SolarEvent {
+                    born_t_ms: e.born_t_ms,
+                    stage: e.stage.clone(),
+                    deploy: e.deploy,
                 })
                 .collect(),
         }

@@ -16,6 +16,8 @@
 
 ---
 
+**修订记录（payload_satbus v8 分体，2026-12-06，v1.5）**：功能口白名单由「只接 `jettison`」扩为**四动作** `jettison` / `release_payload` / `solar_deploy` / `solar_retract`（契约权威 = `sim-rocket/docs/collab/payload_satbus/03_架构技术文档.md` §2.5/§2.6 v1.5）；§3 口表 / §6 / §9.3 同步；§4 闭集增「释放载荷驱动 → 载荷级主节点」激活出边例外（唯一带出边的驱动叶，目标恒载荷级）；§9.5 once 型补 `release_payload` 命中锁存、增 solar **hold 型**（每拍重入，runtime 队列「同级后写胜出」）；§9.6 线性 steps 增 `release_payload` step（帆板仅图驱动，无线性 step）。文案冻结：「功能口只接受「抛罩/释放载荷/帆板展开/收起」驱动器」「释放载荷驱动器请挂级段功能口」「帆板驱动器请挂级段功能口」。
+
 ## 1. 目标与边界
 
 - Godot：会话控制 + 图编辑；**不**在展示进程内嵌轨道步进。
@@ -57,7 +59,7 @@
 |----|----------|------------|-----|
 | **飞控口** | 恒露出（v13 两 kind 统一：seed 前缀 = wf_target 快照，mode 驱动可挂无执行器级，投影不因 kind 收窄） | `TargetMode` 引导与 `throttle` / `tvc` / `rcs` 直驱**均合法**（v13 口域统一，与 kind 无关；油门在 TargetMode 参数内或由直驱写） | 有 |
 | **分离口** | ≥1 分离器 | 仅分离器驱动 + **激活**驱动 | 有 |
-| **功能口** | ≥1 未抛罩瓣级（v1.1 payload_satbus：`stage_ports_from_assembly` 按 `is_fairing_shell && !detached` 投影——装配含未抛罩瓣 → 所有级露出；无罩瓣装配维持不露，v13 零回归） | **只接 `jettison` 抛罩驱动**（v1.1 修订，2026-12-04：v1「口位预留不接驱动」撤销；其余驱动含 TargetMode 一律拒绝） | v1.1 启用 |
+| **功能口** | ≥1 未抛罩瓣级 **或** ≥1 载荷体级（v1.5 payload_satbus v8：`stage_ports_from_assembly` 按 `is_fairing_shell && !detached` **∨** `is_payload_unit` 投影——装配含未抛罩瓣或载荷体 → 所有级露出；两者皆无维持不露，v13 零回归） | **四动作**：`jettison`（全部罩瓣）/ `release_payload`（首个载荷体，唯一带激活出边）/ `solar_deploy` / `solar_retract`（首个载荷体帆板，hold 型）（v1.5 修订，2026-12-06：v1.1「只接 jettison」扩白名单；其余驱动含 TargetMode 一律拒绝） | v1.1 启用 / v1.5 扩 |
 
 规则：
 
@@ -79,7 +81,7 @@
 | 条件 / 延时 → 驱动 | 是（域随祖先口） |
 | 条件 / 延时 → 停机（Halt） | 是 |
 | 条件 / 延时 → 主节点 | 否 |
-| 能力驱动 → 任意 | 否（叶） |
+| 能力驱动 → 任意 | 否（叶）——**例外（v1.5）**：`release_payload` 驱动允许恰好 **1 条**出边 → 载荷级主节点激活口（目标必须 `is_payload_unit` 级，否则校验拒「只能连接载荷体级段」；命中锁存后沿出边激活载荷级，激活出口语义 §5.2）；`jettison` / `solar_*` 无出边 |
 | 激活 → 下一主节点 | 是（必接；无交棒则不要放激活） |
 | 激活 → 控制器 / 其他驱动 | 否（叶） |
 | 激活挂在非分离口 | 否 |
@@ -277,14 +279,14 @@ schema 维持 1；纯参数语义，**不新增驱动类型**（`E_DRIVE_KIND` �
 |--|------------------------|----------------------|
 | 飞控口驱动 | `TargetMode` 与 `throttle` / `tvc` / `rcs` 均合法（v13 口域统一） | 同左 |
 | 分离口 | 分离器 + 激活 | 同左 |
-| 功能口 | 只接抛罩驱动 `jettison`（v1.1，2026-12-04——v1「预留」撤销） | 同左 |
+| 功能口 | 四动作 `jettison` / `release_payload` / `solar_deploy` / `solar_retract`（v1.5，2026-12-06） | 同左 |
 | 飞控口条件个数 | 不限（2026-11-15 修订：撤销 v13「≤1」静态校验——条件每拍只走一支，子树累加计数把嵌套分段引导误判为并发；同拍多引导按下方写序语义执行并运行时告警） | 同左 |
 | 姿控计算 | `TargetController` 内置 | 用户拼 Base 单元；v1 开环跑通 |
 
 `TargetMode`：`vertical_hold` / `pitch_to` / `nose_to`（罗盘机头指向：`azimuth` 方位 0=北顺时针、`elevation` 仰角；参数同现行 CONTROLLER / CONFIG_TOML）/ `prograde_hold` / `retrograde_hold` / `gravity_turn`。  
 多 TargetMode 叶同时激活：**不拦截**——`set_mode` 互覆，同拍仅**遍历序最后者生效**（先 visit 叶当拍被覆盖，为死代码）；运行时对同拍多次引导发令打 WARN。同类型节点同色（见下）。
 
-**同拍混用写序注记（v13；2026-11-15 去规则化修订）**：TargetMode 引导（`target.tick` 内嵌油门写入）与 `throttle` 直驱同拍作用于同一执行器组时，**后执行者胜出**（图遍历序决定，行为确定但不作为编排契约）。同拍多引导发令由运行时打 WARN（人话提示「仅最后一个生效」）；编辑器侧软提示属交互层职责，不做静态拒绝。TVC/RCS 直驱与 TargetMode 姿态回路同拍叠加属开环偏置，语义同 Super 档现行行为。**Jettison 同拍写序（v1.1 补记）**：抛罩为一次性结构操作（非连续执行器写入），与引导/直驱同拍无电平覆盖关系；命中（拆走 ≥1 瓣）后锁存本叶不再执行，且重建 caps（罩瓣分离点消失）——同拍在其后执行的驱动按重建后 caps 解析组 id。KillRot 直驱轴注册表按「控制 tick → take_rcs_written → killrot tick」冻结顺序消费（CONTROLLER.md §KillRot）。
+**同拍混用写序注记（v13；2026-11-15 去规则化修订）**：TargetMode 引导（`target.tick` 内嵌油门写入）与 `throttle` 直驱同拍作用于同一执行器组时，**后执行者胜出**（图遍历序决定，行为确定但不作为编排契约）。同拍多引导发令由运行时打 WARN（人话提示「仅最后一个生效」）；编辑器侧软提示属交互层职责，不做静态拒绝。TVC/RCS 直驱与 TargetMode 姿态回路同拍叠加属开环偏置，语义同 Super 档现行行为。**Jettison 同拍写序（v1.1 补记）**：抛罩为一次性结构操作（非连续执行器写入），与引导/直驱同拍无电平覆盖关系；命中（拆走 ≥1 瓣）后锁存本叶不再执行，且重建 caps（罩瓣分离点消失）——同拍在其后执行的驱动按重建后 caps 解析组 id。KillRot 直驱轴注册表按「控制 tick → take_rcs_written → killrot tick」冻结顺序消费（CONTROLLER.md §KillRot）。**ReleasePayload / Solar 同拍写序（v1.5 补记）**：`release_payload` 一次性结构操作（同 Jettison）——命中（undock 载荷体）后锁存本叶 + 重建 caps（载荷体自caps 激活出口生效）；`solar_deploy` / `solar_retract` 为 **hold 型**（每拍重入非锁存），同拍并发展开/收起由 runtime 队列「同级后写胜出」收敛（IR 子节点序决定，消费端 GD facade 渐进播放幂等），与引导/直驱无电平覆盖关系。
 
 ---
 
@@ -576,7 +578,7 @@ Target 基础文件自身 Halt 出边 = 0 不变；合成产物 IR 携带合成�
 |-------------|------|----------------|
 | `target` / `super` | `flight` | `mode` = TargetMode 名 + 该模式参数（同现行 phases）**或** `action` ∈ `throttle`\|`tvc`\|`rcs` + 对应字段（同现行 steps）；两类不可混写在同一节点。可选 `write` = `target`\|`delta`（serde 缺省 `target`）：驱动写入模式，仅 `nose_to` / `pitch_to` 引导与 `throttle` 直驱三处载体合法（其余变体上的 `write` 键被 serde 忽略）——两模式语义 / 主标量集 / 钳制归属见 §5.7 |
 | `target` / `super` | `sep` | `action = "separate"`, `point` = 分离点 id |
-| 任一 | `function` | `action = "jettison"`，**无附加字段**（无 group/point/level/write；v1.1 payload_satbus，2026-12-04）。目标 = 装配内全部 `is_fairing_shell && !detached` 级（按标记全局解析，挂任意级段皆全抛）；无罩瓣空操作；幂等 once（命中才锁存 `once_spent` + caps 重建）。其余驱动（含 TargetMode / throttle / tvc / rcs / separate）在功能口一律拒绝（`check_drive_domain`，文案「功能口只接受「抛罩」驱动器」） |
+| 任一 | `function` | **四动作单元变体，无附加字段**（无 group/point/level/write；v1.1 `jettison`，v1.5 扩白名单 2026-12-06）：`action = "jettison"` 目标 = 全部 `is_fairing_shell && !detached` 级（挂任意级段皆全抛；无罩瓣空操作）；`action = "release_payload"` 目标 = 首个 `is_payload_unit && !detached` 且有连接口的级（M3 单载荷语义；罩门禁——装配存在未抛罩瓣 → 拒绝不锁存；undock 前切 `active` 焦点迁移；幂等 once）；`action = "solar_deploy"` / `"solar_retract"` 目标 = 首个载荷体帆板（hold 型每拍重入，事件经 TTL 队列下发 GD facade 渐进正/倒播，runtime「同级后写胜出」幂等）。其余驱动（含 TargetMode / throttle / tvc / rcs / separate）在功能口一律拒绝（`check_drive_domain`，文案「功能口只接受「抛罩/释放载荷/帆板展开/收起」驱动器」） |
 
 数值校验与 kind 无关：`throttle` 的 `level` 须在 [0,1]（**`write = "delta"` 放行**——增量量可负，绝对值在驱动激活写入处钳 [0,1]，§5.7）；`tvc` 的 pitch/yaw 限幅同执行器。
 
@@ -627,13 +629,14 @@ to_port = "in"         # 可省略；预留
 
 ### 9.5 运行时状态（不进 TOML）
 
-调度器内存态：每 `main` 的 `IDLE|ACTIVE|INVALID`；每 `delay` 的累加器与已触发次数；每 `drive(separate)` / `drive(jettison, 命中才锁存)` / `activate` 的「本 ACTIVE 周期是否已用尽」。进入 ACTIVE 时重置该主子树内延时与一次有效标记。
+调度器内存态：每 `main` 的 `IDLE|ACTIVE|INVALID`；每 `delay` 的累加器与已触发次数；每 `drive(separate)` / `drive(jettison|release_payload, 命中才锁存)` / `activate` 的「本 ACTIVE 周期是否已用尽」；`drive(solar_deploy|solar_retract)` 为 **hold 型**（不锁存，ACTIVE 期每拍重入发事件）。进入 ACTIVE 时重置该主子树内延时与一次有效标记。
 
 ### 9.6 与线性格式
 
 - **新文件**：只写图 IR（本节）。
 - **旧 `[[phases]]` / `[[steps]]`**：继续可被现行解析器加载，直至 W1+ 迁移完成；不与图 IR 混在同一文件。
 - **线性 `[[steps]]` 新增 `jettison`（v1.1 payload_satbus，2026-12-04）**：`[[steps]]` 内 `action = "jettison"`，`StepDesc::Jettison` 单元变体、无参数、**无 stage 绑定 = 全部罩瓣**（`separation::jettison_all` 全局标记解析；无罩瓣空操作、重复天然幂等），语义同图驱动；步骤执行后命中则重建 caps（与 `separate` 同判）。schema 见 [`CONFIG_TOML.md`](CONFIG_TOML.md) steps 表（INS-OR 批次同步）。
+- **线性 `[[steps]]` 新增 `release_payload`（v1.5 payload_satbus v8，2026-12-06）**：`[[steps]]` 内 `action = "release_payload"`，`StepDesc::ReleasePayload` 单元变体、无参数、无 stage 绑定 = 首个载荷体（`separation::release_payload`：罩门禁拒绝 warn 后空推进；undock 前切 `active` 焦点迁移；命中才重建 caps），语义同图驱动。**帆板动作无线性 step**（`solar_deploy` / `solar_retract` 仅图 IR ActionDrive；线性 step 语义无「每拍重入」载体）。
 - 不要求 Godot 再导出线性格式；若需兼容 cli 旧路径，可由工具图→线性单向编译（非产品主路径）。
 
 字段表权威在本文；[`CONFIG_TOML.md`](CONFIG_TOML.md) 控制工作流节保留现行线性说明并链到本节。实现时 `orbitx-controller` 增加 `graph` 模块解析本 IR。

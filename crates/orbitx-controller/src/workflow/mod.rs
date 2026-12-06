@@ -134,6 +134,12 @@ pub trait WorkFlow: Send {
         Vec::new()
     }
 
+    /// v8 帆板事件取走（solar 驱动命中；(vessel_name, deploy, born_step) 批量）。
+    /// 线性路径无 solar 驱动 → 默认空（图编排覆写）。
+    fn take_solar_events(&mut self) -> Vec<(String, bool, u64)> {
+        Vec::new()
+    }
+
     /// 分离类操作（Separate/Jettison 输入通道，03 §4.2）后的 caps 重建通知：
     /// 图编排重建主 caps + 归零油门回显锁存（旧锁存属于已抛掉舱段，与图内
     /// Separate 驱动分支同语义）；线性工作流 no-op（缺省实现）。仅输入通道
@@ -362,6 +368,10 @@ pub enum StepDesc {
     /// 步骤天然幂等（已 detached 不再命中）。
     #[serde(rename = "jettison")]
     Jettison,
+    /// v8 星箭分离（用户设计「释放载荷」）：语义同图驱动
+    /// `ActionDrive::ReleasePayload`（is_payload_unit 全局首个 M3 + 罩门禁 +
+    /// 焦点迁移）；无已挂载荷空操作；重复幂等。
+    ReleasePayload,
     #[serde(rename = "wait")]
     Wait { duration: f64 },
 }

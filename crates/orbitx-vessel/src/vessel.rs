@@ -65,6 +65,10 @@ pub struct Vessel {
     /// 结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析的消费标记。
     /// 缺省 false = 普通级。
     pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}；payload_satbus v8 键面）。
+    /// `release_payload` 目标解析 / 焦点迁移 / 工作流能力投影的消费标记。
+    /// 缺省 false = 普通级。
+    pub is_payload_unit: bool,
     /// 蒙皮温度 [K]（集总热模型状态，`thermal.rs` 积分；热失效判据输入）。
     /// 初值 = 台面标准环境温 288.15 K。
     pub skin_temp_k: f64,
@@ -143,6 +147,8 @@ impl Vessel {
             // is_fairing_shell 透传（payload_satbus §2.1，INS-OR）：
             // StageConfig → StageSpec → Vessel 全链同键名。
             is_fairing_shell: spec.is_fairing_shell,
+            // v8 分体透传（同链同键名）。
+            is_payload_unit: spec.is_payload_unit,
             skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
@@ -394,12 +400,21 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             efficiency: t.efficiency,
         })
         .collect();
+    // 坐标系加载边界（2026-12-06 用户实测「抛罩左右瓣交叉」根因）：sim.toml
+    // 的口位姿由导出器按 **Godot 右手系**（设计根系，scene.toml 同约定）写出，
+    // 而 orbitx 物理世界为**左手系**（GD 侧 CoordMap z 翻转单一边界）——横向
+    // 数字直读即镜像：对接期视觉走 scene.toml（Godot 帧）完全掩盖，一
+    // detach，体 telem 经 CoordMap 翻回 Godot 就跳到镜像侧 = 分离体视觉交叉
+    // （轴向 dock 的 y 分量不受 z 翻转影响，故轴上周转了数月才现形）。
+    // 口 pos/dir 在此做 z 分量翻转（S·v·S 的向量形式）= 单一边界装载；
+    // rot 为滚转参考（轴向语义），不翻。RCS 喷口为 role 语义（成对对称），
+    // 本边界不触及，另行审计。
     let docks = cfg.docks.as_ref().map(|ds| {
         ds.iter()
             .map(|d| {
                 DockPort::with_rot(
-                    Vec3::new(d.pos[0], d.pos[1], d.pos[2]),
-                    Vec3::new(d.dir[0], d.dir[1], d.dir[2]),
+                    Vec3::new(d.pos[0], d.pos[1], -d.pos[2]),
+                    Vec3::new(d.dir[0], d.dir[1], -d.dir[2]),
                     Vec3::new(d.rot[0], d.rot[1], d.rot[2]),
                 )
             })
@@ -474,6 +489,7 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
         // is_fairing_shell 透传（payload_satbus 键名契约 §2.1）：sim.toml
         // SimStage.is_fairing_shell → StageConfig 同名键 → StageSpec → Vessel。
         is_fairing_shell: cfg.is_fairing_shell,
+        is_payload_unit: cfg.is_payload_unit,
     }
 }
 

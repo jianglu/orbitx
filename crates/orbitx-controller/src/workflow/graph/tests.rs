@@ -3231,6 +3231,265 @@ fn jettison_stage_ports_projection_by_shell_presence() {
 
 /// 功能口 v1.1：只接 jettison（其余驱动含 TargetMode 一律拒绝，文案冻结）；
 /// flight 口拒 jettison；sep 口拒 jettison。
+/// v8 分体 fixture：S1 ← S2 ← P1(is_payload_unit) + F1/F2(is_fairing_shell)。
+fn bay_payload_ports_and_graph() -> (HashMap<String, StagePorts>, &'static str) {
+    // 直接构造五级 v8 装配（与 separation tests bay_and_payload 同构键面）。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![
+        mk("S1", false, false),
+        s2,
+        mk("P1", true, false),
+        mk("F1", false, true),
+        mk("F2", false, true),
+    ];
+    let mut asm = Assembly::with_dock_links(
+        &stages,
+        StateVectors::default(),
+        &[(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)],
+    );
+    let ports = stage_ports_from_assembly(&asm);
+    // 图：ignite → S1 main →(function)→ release_payload 驱动叶
+    let graph = r#"
+schema = 1
+kind = "super"
+name = "v8rel"
+[[nodes]]
+id = "ign0"
+type = "ignite"
+[[nodes]]
+id = "m1"
+type = "main"
+stage = "S1"
+[[nodes]]
+id = "rp"
+type = "drive"
+action = "release_payload"
+[[edges]]
+from = "ign0"
+to = "m1"
+[[edges]]
+from = "m1"
+from_port = "function"
+to = "rp"
+"#;
+    (ports, graph)
+}
+
+/// v8 功能口挂释放载荷驱动 → 校验通过；挂飞控/分离口 → 拒（三处文案）。
+fn release_payload_drive_domain_rules() {
+    use crate::workflow::graph::GraphIr;
+    let (ports, graph) = bay_payload_ports_and_graph();
+    from_toml_str(&graph, Some(&ports)).expect("功能口接释放载荷须通过");
+
+    // 飞控口挂释放载荷 → 拒。
+    let bad_flight = graph.replace(
+        r#"[[edges]]
+from = "m1"
+from_port = "function"
+to = "rp""#,
+        r#"[[edges]]
+from = "m1"
+from_port = "flight"
+to = "rp""#,
+    );
+    let err = from_toml_str(&bad_flight, Some(&ports)).unwrap_err();
+    assert!(
+        err.to_string().contains("释放载荷驱动器请挂级段功能口"),
+        "{err}"
+    );
+
+    // 分离口挂释放载荷 → 拒。
+    let bad_sep = graph.replace(
+        r#"from_port = "function"
+to = "rp""#,
+        r#"from_port = "sep"
+to = "rp""#,
+    );
+    let err2 = from_toml_str(&bad_sep, Some(&ports)).unwrap_err();
+    assert!(err2.to_string().contains("分离口只能挂分离器驱动"), "{err2}");
+}
+
+#[test]
+/// v8 激活出口：release 命中后沿出边激活载荷级 main（载荷体驱动器自此生效）。
+#[test]
+fn release_payload_exit_activates_payload_main() {
+    let (ports, graph) = bay_payload_ports_and_graph();
+    // 图追加：rp 出边 → mp2（P1 载荷级 main 卡）
+    let graph_with_exit = format!(
+        "{}\n[[nodes]]\nid = \"mp2\"\ntype = \"main\"\nstage = \"P1\"\n[[edges]]\nfrom = \"rp\"\nto = \"mp2\"\n",
+        graph
+    );
+    let ir = from_toml_str(&graph_with_exit, Some(&ports)).expect("出边校验通过");
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![
+        mk("S1", false, false),
+        s2,
+        mk("P1", true, false),
+        mk("F1", false, true),
+        mk("F2", false, true),
+    ];
+    let mut asm = Assembly::with_dock_links(
+        &stages,
+        StateVectors::default(),
+        &[(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)],
+    );
+    asm.active = 0;
+    let mut wf = GraphWorkFlow::try_new(ir, &asm, 0.0).unwrap();
+    wf.ignite();
+    let slice = Slice::default();
+    // 罩未抛：门禁拒 → 出边不激活（mp2 保持 Idle）
+    for _ in 0..2 {
+        wf.tick(&mut asm, &slice, 0.05);
+    }
+    assert_eq!(
+        wf.main_state("mp2"),
+        Some(crate::workflow::graph::MainState::Idle),
+        "罩未抛激活出口不得触发"
+    );
+    // 抛罩 → release 命中 → mp2 激活
+    crate::separation::jettison_all(&mut asm);
+    let _ = asm.take_pending_separations();
+    for _ in 0..2 {
+        wf.tick(&mut asm, &slice, 0.05);
+    }
+    assert_eq!(
+        wf.main_state("mp2"),
+        Some(crate::workflow::graph::MainState::Active),
+        "释放命中后激活出口触发载荷级 main"
+    );
+    // 出边反向校验：出边连到非载荷级 → 校验拒（同 fixture 换 S2）
+    let bad_exit = format!(
+        "{}\n[[nodes]]\nid = \"mp2\"\ntype = \"main\"\nstage = \"S2\"\n[[edges]]\nfrom = \"rp\"\nto = \"mp2\"\n",
+        graph
+    );
+    let err = from_toml_str(&bad_exit, Some(&ports)).unwrap_err();
+    assert!(
+        err.to_string().contains("只能连接载荷体级段"),
+        "非载荷体目标须拒：{err}"
+    );
+}
+
+fn release_payload_drive_executes_and_moves_focus() {
+    let (ports, graph) = bay_payload_ports_and_graph();
+    let ir = from_toml_str(&graph, Some(&ports)).expect("校验通过");
+    // 构五级装配并落 active 到 S1（点火态）
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![
+        mk("S1", false, false),
+        s2,
+        mk("P1", true, false),
+        mk("F1", false, true),
+        mk("F2", false, true),
+    ];
+    let mut asm = Assembly::with_dock_links(
+        &stages,
+        StateVectors::default(),
+        &[(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)],
+    );
+    asm.active = 0;
+    // 罩门禁：罩未抛先发 release → 拒（无操作），载荷与焦点零变化
+    let mut wf = GraphWorkFlow::try_new(ir.clone(), &asm, 0.0).unwrap();
+    wf.ignite();
+    let slice = Slice::default();
+    for _ in 0..3 {
+        wf.tick(&mut asm, &slice, 0.05);
+    }
+    assert!(!asm.vessels[2].detached, "罩未抛载荷不得释放");
+    // 抛罩 → 再发 release → 焦点切载荷
+    crate::separation::jettison_all(&mut asm);
+    let _ = asm.take_pending_separations();
+    let mut wf2 = GraphWorkFlow::try_new(ir, &asm, 0.0).unwrap();
+    wf2.ignite();
+    for _ in 0..3 {
+        wf2.tick(&mut asm, &slice, 0.05);
+    }
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("P1 存在");
+    assert_eq!(asm.active, p_idx, "焦点自动切载荷");
+    assert!(!asm.vessels[p_idx].detached, "载荷体保活");
+}
+
 #[test]
 fn jettison_drive_domain_rules() {
     let asm = module_two_shells_and_booster();
@@ -3267,14 +3526,14 @@ to = "dt"
 "#;
     let err = from_toml_str(bad_throttle, Some(&ports)).unwrap_err();
     assert!(
-        err.to_string().contains("功能口只接受「抛罩」驱动器"),
+        err.to_string().contains("功能口只接受「抛罩/释放载荷/帆板展开/收起」驱动器"),
         "文案须为 v1.1 教义：{err}"
     );
 
     // function 口挂 TargetMode → 拒。
     let bad_target = jettison_graph("S1").replace("action = \"jettison\"", "mode = \"vertical_hold\"\nthrottle = 1.0");
     let err = from_toml_str(&bad_target, Some(&ports)).unwrap_err();
-    assert!(err.to_string().contains("功能口只接受「抛罩」驱动器"), "{err}");
+    assert!(err.to_string().contains("功能口只接受「抛罩/释放载荷/帆板展开/收起」驱动器"), "{err}");
 
     // flight 口挂 jettison → 拒。
     let bad_flight = jettison_graph("S1").replace("from_port = \"function\"", "from_port = \"flight\"");
@@ -3491,4 +3750,178 @@ to = "dr"
     // （陈旧条目不跨拍存活）。
     wf.tick(&mut asm, &slice, 0.02);
     assert!(wf.take_rcs_written().is_empty(), "无直驱拍注册表为空");
+}
+
+
+// ───────────── v8 solar 驱动（帆板展开/收起；Function 域 + hold 型事件） ─────────────
+
+/// v8 solar fixture：bay 装配 + 功能口挂帆板展开/收起双驱动叶。
+fn solar_ports_and_graph() -> (HashMap<String, StagePorts>, String) {
+    let (ports, graph) = bay_payload_ports_and_graph();
+    // release_payload 叶替换为 solar_deploy / solar_retract 双叶
+    let solar_graph = graph
+        .replace(
+            r#"[[nodes]]
+id = "rp"
+type = "drive"
+action = "release_payload""#,
+            r#"[[nodes]]
+id = "sd"
+type = "drive"
+action = "solar_deploy"
+[[nodes]]
+id = "sr"
+type = "drive"
+action = "solar_retract""#,
+        )
+        .replace(
+            r#"[[edges]]
+from = "m1"
+from_port = "function"
+to = "rp""#,
+            r#"[[edges]]
+from = "m1"
+from_port = "function"
+to = "sd"
+[[edges]]
+from = "m1"
+from_port = "function"
+to = "sr""#,
+        );
+    (ports, solar_graph)
+}
+
+#[test]
+fn solar_drive_domain_rules() {
+    use crate::workflow::graph::GraphIr;
+    let (ports, graph) = solar_ports_and_graph();
+    from_toml_str(&graph, Some(&ports)).expect("功能口接帆板驱动须通过");
+
+    // 飞控口挂帆板驱动 → 拒（文案冻结）。
+    let bad_flight = graph.replace(
+        r#"from_port = "function"
+to = "sd""#,
+        r#"from_port = "flight"
+to = "sd""#,
+    );
+    let err = from_toml_str(&bad_flight, Some(&ports)).unwrap_err();
+    assert!(
+        err.to_string().contains("帆板驱动器请挂级段功能口"),
+        "{err}"
+    );
+
+    // 白名单外动作挂功能口仍拒（回归守卫；throttle 形态 = 直驱带 group/level）。
+    let bad_throttle = graph.replace(
+        r#"id = "sd"
+type = "drive"
+action = "solar_deploy""#,
+        r#"id = "sd"
+type = "drive"
+action = "throttle"
+group = "S1"
+level = 0.5"#,
+    );
+    let err2 = from_toml_str(&bad_throttle, Some(&ports)).unwrap_err();
+    assert!(
+        err2.to_string().contains("功能口只接受"),
+        "白名单外动作挂功能口须拒：{err2}"
+    );
+}
+
+#[test]
+fn solar_drive_executes_and_drains() {
+    use crate::workflow::graph::{GraphWorkFlow, MainState};
+    let (ports, graph) = solar_ports_and_graph();
+    let ir = from_toml_str(&graph, Some(&ports)).expect("校验通过");
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![
+        mk("S1", false, false),
+        s2,
+        mk("P1", true, false),
+        mk("F1", false, true),
+        mk("F2", false, true),
+    ];
+    let mut asm = Assembly::with_dock_links(
+        &stages,
+        StateVectors::default(),
+        &[(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)],
+    );
+    asm.active = 0;
+    let mut wf = GraphWorkFlow::try_new(ir, &asm, 0.0).unwrap();
+    wf.ignite();
+    let slice = Slice::default();
+    // hold 型：功能口扇出到两叶——同拍原始事件两条（deploy+retract 并发的
+    // 表决收敛在 runtime SolarQueue「同级后写胜出」，controller 层保真转发）。
+    wf.tick(&mut asm, &slice, 0.05);
+    let evs = wf.take_solar_events();
+    assert_eq!(evs.len(), 2, "功能口扇出两叶各一条：{evs:?}");
+    assert_eq!(evs[0].0, "P1", "目标 = 全局首个载荷体级名");
+    assert!(evs[0].1, "deploy 叶 = true");
+    assert!(!evs[1].1, "retract 叶 = false");
+
+    // take 排水：二次取走 = 空（tick 排水链的消费端契约）。
+    assert!(wf.take_solar_events().is_empty(), "取走后须清空");
+
+    // 继续拍：hold 型重入再产出（消费端按级名后写胜出幂等）。
+    wf.tick(&mut asm, &slice, 0.05);
+    assert_eq!(wf.take_solar_events().len(), 2, "hold 型每拍重入");
+
+    // 收起驱动叶命中 → deploy = false 倒播事件（单叶图：sd 节点连同边整体
+    // 退役——悬空驱动节点本身即校验错误，须整卡移除）。
+    let sr_only = bay_payload_ports_and_graph()
+        .1
+        .replace(
+            r#"[[nodes]]
+id = "rp"
+type = "drive"
+action = "release_payload""#,
+            r#"[[nodes]]
+id = "sr"
+type = "drive"
+action = "solar_retract""#,
+        )
+        .replace(
+            r#"[[edges]]
+from = "m1"
+from_port = "function"
+to = "rp""#,
+            r#"[[edges]]
+from = "m1"
+from_port = "function"
+to = "sr""#,
+        );
+    let ir2 = from_toml_str(&sr_only, Some(&ports)).expect("校验通过");
+    let mut wf2 = GraphWorkFlow::try_new(ir2, &asm, 0.0).unwrap();
+    wf2.ignite();
+    wf2.tick(&mut asm, &slice, 0.05);
+    let evs3 = wf2.take_solar_events();
+    assert_eq!(evs3.len(), 1);
+    assert!(!evs3[0].1, "retract 臂 deploy = false");
+    let _ = MainState::Idle; // 保持 import 使用
 }

@@ -395,10 +395,11 @@ impl Assembly {
 
     /// 分离最底层未分离级（兼容旧 API）：对其与上级的连接口调用 `undock`。
     pub fn separate_stage(&mut self) -> usize {
+        // v8 分体：罩瓣不作为底级候选（vessels 序可能罩瓣在前——顺序脆弱）。
         let bottom = self
             .vessels
             .iter()
-            .position(|v| !v.detached)
+            .position(|v| !v.detached && !v.is_fairing_shell)
             .unwrap_or(self.active);
         let attached = self.vessels.iter().filter(|v| !v.detached).count();
         if attached <= 1 {
@@ -407,10 +408,29 @@ impl Assembly {
 
         let bottom_id = self.vessels[bottom].id;
         let sep = self.vessels[bottom].separation_impulse;
-        let port = match self.vessels[bottom]
+        // v8 分体（用户实测 2026-12-06「空格误抛罩瓣」）：罩瓣径向挂当前级
+        // （舱段体跟对当前级后，罩瓣 dock 与轴向延续口同挂在底级上）——
+        // 「第一个已连接口」顺序脆弱，会命中罩瓣径向口。同轴底级分离必须
+        // 找**非罩瓣**延续口（轴向栈延续）；全为罩瓣口 = 无同轴延续，空操作。
+        let port = match self
+            .vessels[bottom]
             .docks
             .iter()
-            .position(|d| d.connected_to.is_some())
+            .enumerate()
+            .find(|(_, d)| {
+                let Some((mate_id, _)) = d.connected_to else {
+                    return false;
+                };
+                // 非罩瓣（径向口顺序脆弱）且**非载荷体**（载荷分界不是级间
+                // 分离点——载荷释放走 release_payload 专属通道）。
+                self.vessel_index_by_id(mate_id)
+                    .map(|mi| {
+                        let m = &self.vessels[mi];
+                        !m.is_fairing_shell && !m.is_payload_unit
+                    })
+                    .unwrap_or(true)
+            })
+            .map(|(p, _)| p)
         {
             Some(p) => p,
             None => return self.active,
@@ -1038,6 +1058,33 @@ impl Assembly {
     /// 未分离级数量。
     pub fn stage_count(&self) -> usize {
         self.vessels.iter().filter(|v| !v.detached).count()
+    }
+
+    /// 是否存在**真实级间边界**：∃ attached 非罩瓣船，其某连接口的 mate 为
+    /// attached 非罩瓣**非载荷体**船。
+    ///
+    /// v8 分体语义（用户实测 2026-12-06「单级+载荷舱空格必须零动作」）：
+    /// 载荷体/罩瓣是载荷模块内部结构（舱段体跟对当前级），不计入级间分离——
+    /// 载荷释放走 `release_payload` 专属通道（罩门禁+焦点迁移+RCS），罩瓣
+    /// 走 Jettison 通道；手动 Separate 的同轴底级只认非载荷/非罩瓣之间的
+    /// 轴向分界（如 芯级↔二级）。单级+载荷舱装配 → false → 空格零动作。
+    pub fn has_coaxial_stage_boundary(&self) -> bool {
+        self.vessels.iter().enumerate().any(|(i, v)| {
+            if v.detached || v.is_fairing_shell {
+                return false;
+            }
+            v.docks.iter().any(|d| {
+                let Some((mate_id, _)) = d.connected_to else {
+                    return false;
+                };
+                self.vessel_index_by_id(mate_id)
+                    .map(|mi| {
+                        let m = &self.vessels[mi];
+                        !m.detached && !m.is_fairing_shell && !m.is_payload_unit
+                    })
+                    .unwrap_or(false)
+            })
+        })
     }
 
     /// 当前活动级名称。

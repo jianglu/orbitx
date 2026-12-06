@@ -288,6 +288,10 @@ struct AppState {
     focus: SliceFocus,
     exit: bool,
     last_auto_sep_step: u64,
+    last_snap_bucket: u64,
+    /// 分离逐帧取证窗口（验证工装）：detached 数变化起 0.4s 内逐拍打印。
+    sep_trace_until_ms: u64,
+    last_detached_count: usize,
     /// 着陆成功/发射失败终局已由 CLI 发送过 Pause（一次性守卫）。
     outcome_pause_sent: bool,
     /// 已展示的爆炸事件（born_t_ms, vessel）去重哨兵。
@@ -305,6 +309,9 @@ impl AppState {
             focus: SliceFocus::Primary,
             exit: false,
             last_auto_sep_step: 0,
+            last_snap_bucket: u64::MAX,
+            sep_trace_until_ms: 0,
+            last_detached_count: usize::MAX,
             outcome_pause_sent: false,
             seen_explosions: std::collections::HashSet::new(),
         }
@@ -523,24 +530,97 @@ async fn run_loop(
     Ok(())
 }
 
-async fn run_smoke(client: &ZenohClient, state: &mut AppState, secs: f64) -> Result<(), String> {
+async fn run_smoke(
+    client: &ZenohClient,
+    state: &mut AppState,
+    secs: f64,
+    child: &mut RuntimeChild,
+) -> Result<(), String> {
     let sub = client.declare_slice_sub().await?;
-    let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.1) + 2.0);
-    // 自动点火以便 smoke 有运动。
+    let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.1) * 3.0 + 30.0);
+    // 自动点火以便 smoke 有运动（workflow 会话发 WorkflowIgnite；control 会话
+    // set_throttle 即点火）。ignite 重试：runtime cmd handler 就绪前发出的命令
+    // 会丢（偶发台面废跑），launched 前每 200ms 重发。
     state.throttle = 1.0;
     client.set_throttle(1.0).await?;
+    let _ = client.set_warp(4.0).await;
+    for _ in 0..25 {
+        drain_slices(&sub, state).await;
+        if state.slice.launched {
+            break;
+        }
+        client.workflow_ignite().await?;
+        client.set_throttle(1.0).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     loop {
         drain_slices(&sub, state).await;
-        maybe_auto_separate(client, state).await;
+        // runtime 存活检测（取证工装）：退出即带状态返回（SIGKILL 无 stderr，靠这里载明）。
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("orbitx-runtime 提前退出: {st}"));
+        }
+        // 注：workflow 会话不调 maybe_auto_separate——auto_sep 在 empty_fuel 拍
+        // 抢跑 undock，与「等推力塌完再分离」的正确程序时序冲突（2026-11-30
+        // 取证：S1 空罐 16.9g 结构解体）；分离时序由工作流驱动（throttle<0.05）。
         let sim_s = state.slice.sim_t as f64 / 1000.0;
-        if sim_s >= secs {
-            for st in &state.slice.stages {
+        // 全程逐拍取证（验证工装）：单行 focus 过载/动压，grep 分离窗口归因用。
+        if let Some(f) = state.slice.focus.as_ref() {
+            eprintln!(
+                "smoke TRACE t={:8.3}s load={:7.3}g q={:8.0} thr={:.2} paused={} stepping={}",
+                sim_s,
+                f.env.as_ref().map(|e| e.load_factor).unwrap_or(0.0),
+                f.env.as_ref().map(|e| e.dynamic_pressure).unwrap_or(0.0),
+                f.throttle,
+                state.slice.paused,
+                state.slice.stepping
+            );
+        }
+        // 周期快照（验证工装）：每 10 sim 秒打各级关键态，供决策门判读。
+        let bucket = (sim_s / 10.0) as u64;
+        if bucket != state.last_snap_bucket {
+            state.last_snap_bucket = bucket;
+            if let Some(f) = state.slice.focus.as_ref() {
                 eprintln!(
-                    "smoke stage: {} throttle={:.3} firing={}",
-                    st.name, st.throttle, st.firing
+                    "smoke t={:6.1}s alt={:8.0} spd={:6.0} q={:8.0} mach={:5.2} load={:6.2}g",
+                    sim_s, f.altitude, f.speed, f.env.as_ref().map(|e| e.dynamic_pressure).unwrap_or(0.0),
+                    f.env.as_ref().map(|e| e.mach).unwrap_or(0.0),
+                    f.env.as_ref().map(|e| e.load_factor).unwrap_or(0.0)
                 );
             }
+            for st in &state.slice.stages {
+                eprintln!(
+                    "smoke t={:6.1}s {} active={} thr={:.2} fuel={:5.1}% det={} crash={}",
+                    sim_s, st.name, st.active, st.throttle, st.fuel_pct, st.detached, st.crashed
+                );
+            }
+        }
+        // 终局提前收（坠毁/结构解体/发射失败）：任务已不可继续，等满 secs 无意义。
+        let ended = !state.slice.crash_msg.is_empty()
+            || !state.slice.launch_failed_msg.is_empty()
+            || state.slice.stages.iter().any(|s| s.crashed);
+        if sim_s >= secs || ended {
+            for st in &state.slice.stages {
+                eprintln!(
+                    "smoke stage: {} throttle={:.3} firing={} fuel={:.1}% detached={} crashed={}",
+                    st.name, st.throttle, st.firing, st.fuel_pct, st.detached, st.crashed
+                );
+            }
+            let f = state.slice.focus.as_ref();
+            eprintln!(
+                "smoke verdict: sim_t={sim_s:.1}s alt={:.0}m speed={:.0} v_horiz={:.0} v_vert={:.0} pe={:.0} ap={:.0} fuel={:.1}% q={:.0} load={:.2}g crashed={} crash_msg={}",
+                f.map(|x| x.altitude).unwrap_or(0.0),
+                f.map(|x| x.speed).unwrap_or(0.0),
+                f.map(|x| x.v_horiz).unwrap_or(0.0),
+                f.map(|x| x.v_vert).unwrap_or(0.0),
+                state.slice.orbit.as_ref().map(|o| o.pe_alt).unwrap_or(0.0),
+                state.slice.orbit.as_ref().map(|o| o.ap_alt).unwrap_or(0.0),
+                f.map(|x| x.fuel_pct).unwrap_or(0.0),
+                f.and_then(|x| x.env.as_ref().map(|e| e.dynamic_pressure)).unwrap_or(0.0),
+                f.and_then(|x| x.env.as_ref().map(|e| e.load_factor)).unwrap_or(0.0),
+                ended,
+                state.slice.crash_msg,
+            );
             eprintln!(
                 "smoke ok: sim_t={sim_s:.2}s alt={:.1}m launched={} stages={}",
                 state
@@ -628,7 +708,7 @@ async fn main() {
 
     let mut state = AppState::new();
     let run_result = if let Some(secs) = args.smoke {
-        run_smoke(&client, &mut state, secs)
+        run_smoke(&client, &mut state, secs, &mut child)
             .await
             .map_err(|e| std::io::Error::other(e))
     } else {

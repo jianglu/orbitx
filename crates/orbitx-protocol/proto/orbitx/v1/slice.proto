@@ -77,6 +77,21 @@ message Slice {
   // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。stage = 机制名（S 序号，
   // 全链不变）。
   repeated StageActivated stage_activated_events = 59;
+  // v8 帆板事件 TTL 队列快照（solar ActionDrive；TTL 语义同 stage_activated_events：
+  // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重，重复展开/收起幂等）。
+  // stage = 机制名（载荷级 P 序号，全链不变）。
+  repeated SolarEvent solar_events = 60;
+}
+
+// 单次帆板事件（payload_satbus v8，队列元素）：solar 驱动器命中（hold 型每拍
+// 重入，runtime 按 (stage, deploy) 去重保留最新 born_step）。
+message SolarEvent {
+  // 事件产生物理步的时间戳 [ms]（runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 目标级名（机制名，载荷级 P 序号；呈现层经 caps display_name 映射，不经本键）。
+  string stage = 2;
+  // true = 展开（正播）/ false = 收起（倒播）。
+  bool deploy = 3;
 }
 
 // 单次级段激活事件（payload_satbus R-6，队列元素）：主节点首次迁移 Active。
@@ -226,6 +241,10 @@ message StageTelem {
   double rcs_lin_x = 15;
   double rcs_lin_y = 16;
   double rcs_lin_z = 17;
+  // v8 分体：该级是载荷体独立级（P{n}）。消费方：GD 释放识别（detached 翻沿
+  // ∧ is_payload_unit → 焦点/RCS 派生）/ 载荷舱面板态 / 任务侧。proto3 缺省
+  // false = 普通级（旧 runtime 零回归）。
+  bool is_payload_unit = 18;
 }
 
 message AttitudeTelem {

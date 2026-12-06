@@ -244,6 +244,9 @@ pub struct StageSpec {
     /// 消费方：结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析。
     /// 缺省 false = 普通级（旧档兼容零回归）。
     pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}）。消费方：release_payload 目标解析 /
+    /// 焦点迁移 / 工作流能力投影。缺省 false = 普通级。
+    pub is_payload_unit: bool,
 }
 
 impl StageSpec {

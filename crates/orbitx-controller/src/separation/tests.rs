@@ -210,6 +210,135 @@ fn module_and_two_shells() -> Assembly {
 
 /// WB-5a：双罩瓣装配一次全抛——F1/F2 均 detached、返回含两者、
 /// `pending_separations` 事件链复用（两瓣入队）。
+/// v8 分体 fixture：S1(芯) ← S2(舱段体) ← P1(载荷体 is_payload_unit) + F1/F2
+/// （罩瓣级挂在 S2 侧，is_fairing_shell）。dock 链 = with_dock_links 顺序链。
+fn bay_and_payload() -> Assembly {
+    let mk = |name: &'static str, dry: f64, is_pu: bool, is_fs: bool, docks: usize| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            dry,
+            dry,
+            dry * 1.2,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        if docks > 2 {
+            sp.docks = Some((0..docks)
+                .map(|i| {
+                    DockPort::with_rot(
+                        Vec3::new(0.0, 0.0, 0.0),
+                        Vec3::new(0.0, 1.0, 0.0),
+                        Vec3::new(0.0, 0.0, 1.0),
+                    )
+                })
+                .collect());
+        }
+        sp
+    };
+    let stages = vec![
+        mk("S1", 1000.0, false, false, 2),
+        mk("S2", 120.0, false, false, 4), // 底口+顶口(P1)+两径向口(F1/F2)
+        mk("P1", 2691.4, true, false, 2),
+        mk("F1", 1005.0, false, true, 2),
+        mk("F2", 1005.0, false, true, 2),
+    ];
+    // 真实 v8 拓扑：S1↔S2（堆叠）、S2↔P1（堆叠）、S2↔F1、S2↔F2（罩瓣径向挂舱段级）
+    let links = vec![(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)];
+    Assembly::with_dock_links(&stages, StateVectors::default(), &links)
+}
+
+/// v8 释放载荷：罩已抛 → P1 undock + 焦点自动切载荷（asm.active=P1）；
+/// 拆走侧 = 旧箭体栈（bay）。
+#[test]
+fn v8_release_payload_focus_follows_payload() {
+    let mut asm = bay_and_payload();
+    // 先抛罩（罩瓣径向挂 S2：逐瓣单拆）
+    let hit = jettison_all(&mut asm);
+    assert_eq!(hit, vec![3, 4], "罩瓣全抛（F1/F2 拆走侧）");
+    let _ = asm.take_pending_separations();
+    asm.active = 0; // 释放前主控 = 底级（发射态）
+    let released = release_payload(&mut asm).expect("罩已抛应放行");
+    // 拆走侧 = 舱段体栈（bay）；载荷体 P1 保活
+    assert!(!released.is_empty(), "载荷体拆走");
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("载荷体 vessel 存在");
+    assert!(!asm.vessels[p_idx].detached, "载荷体保活（未 detached）");
+    assert_eq!(asm.active, p_idx, "焦点自动切载荷");
+}
+
+/// v8 门禁：罩未抛 → 拒绝（FAIRING_STILL_ON），载荷与焦点零变化。
+#[test]
+fn v8_release_payload_gate_rejects_with_fairing_on() {
+    let mut asm = bay_and_payload();
+    asm.active = 0;
+    let err = release_payload(&mut asm).expect_err("罩未抛须拒绝");
+    assert_eq!(err, "FAIRING_STILL_ON");
+    assert_eq!(asm.active, 0, "焦点零变化");
+    assert!(!asm.vessels[2].detached, "载荷体零变化");
+    assert!(asm.take_pending_separations().is_empty(), "零分离事件");
+}
+
+/// v8 幂等（N9）：载荷已释放 → 再触发 Ok(空)。
+#[test]
+fn v8_release_payload_repeat_is_noop() {
+    let mut asm = bay_and_payload();
+    let _ = jettison_all(&mut asm);
+    let _ = asm.take_pending_separations();
+    let first = release_payload(&mut asm).expect("首释放放行");
+    assert!(!first.is_empty());
+    let _ = asm.take_pending_separations();
+    let second = release_payload(&mut asm).expect("幂等不报错");
+    assert!(second.is_empty(), "重复触发空操作");
+}
+
+/// v8 M3 单载荷语义：装配序首个未释放载荷体命中（多载荷装配首释放不动第二个）。
+#[test]
+fn v8_release_payload_first_unit_only() {
+    let mk = |name: &'static str, is_pu: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            100.0,
+            100.0,
+            120.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp
+    };
+    let stages = vec![mk("B", false), mk("PA", true), mk("PB", true)];
+    let mut asm = Assembly::new(&stages, StateVectors::default());
+    let released = release_payload(&mut asm).expect("放行");
+    assert_eq!(released, vec![0], "首释放只拆 B↔PA（keep=含 active 的 PA，B 拆走侧）");
+    // PA 保活且已 detached？——undock 拆走侧判定：keep = 含 active（PA）→
+    // B 拆走。PA 在组合体保活。
+    let pa_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.name == "PA")
+        .expect("PA 存在");
+    assert!(!asm.vessels[pa_idx].detached, "PA 保活");
+    let pb_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.name == "PB")
+        .expect("PB 存在");
+    assert!(!asm.vessels[pb_idx].detached, "PB 未释放保活");
+}
+
 #[test]
 fn wb5_jettison_all_docks_both_shells() {
     let mut asm = module_and_two_shells();

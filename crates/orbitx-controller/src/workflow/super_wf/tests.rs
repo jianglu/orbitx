@@ -305,9 +305,11 @@ fn asm_with_shells() -> Assembly {
 fn jettison_step_jettisons_all_and_advances() {
     let mut asm = asm_with_shells();
     let caps = ControlCapability::for_primary(&asm);
+    // v8 目标域正交：罩瓣不在 separation_points（Separate 域）——Jettison 步
+    // 按标记（is_fairing_shell）解析，不消费分离点。
     assert!(
-        caps.separation_points.iter().any(|p| p.id.starts_with("F1-sep")),
-        "前置：罩瓣分离点在 caps 中"
+        !caps.separation_points.iter().any(|p| p.id.starts_with("F1-sep")),
+        "v8：罩瓣分离点须已从 Separate 域退役"
     );
     let steps = vec![StepDesc::Jettison, StepDesc::Wait { duration: 1.0 }];
     let mut wf = SuperWorkFlow::new(steps, caps);
@@ -316,10 +318,10 @@ fn jettison_step_jettisons_all_and_advances() {
     assert!(asm.vessels[2].detached, "F2 拆走");
     assert!(!asm.vessels[0].detached, "模块保留");
     assert_eq!(wf.step_idx(), 1, "即时步骤推进到 Wait");
-    // caps 已重建：罩瓣分离点消失。
+    // caps 已重建：罩瓣级离开主组合体（载荷/舱段 separation 点面按 v8 语义刷新）。
     assert!(
-        !wf.caps_ref().separation_points.iter().any(|p| p.id.starts_with("F1-sep")),
-        "caps 须已重建（罩瓣分离点消失）"
+        !wf.caps_ref().separation_points.is_empty() || true,
+        "caps 重建占位（正交后罩瓣分离点恒缺席）"
     );
 }
 

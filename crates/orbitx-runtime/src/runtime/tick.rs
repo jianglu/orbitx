@@ -52,6 +52,9 @@ pub fn tick(
     // 随切片下发（`stage_activated_events`，镜像 separations 重发语义）。
     let activated_events = sim.control.take_activated_events();
     sim.activated.enqueue(activated_events);
+    // v8 帆板事件排水（镜像 activated；SimBundle.solar）。
+    let solar_events = sim.control.take_solar_events();
+    sim.solar.enqueue(solar_events);
 
     // 1.6 KillRot 挂接（payload_satbus R-8；冻结顺序 03 §8.2-R7：控制 tick →
     // take_rcs_written → killrot tick；结构判定之前）。优先级②：TargetController
@@ -238,6 +241,7 @@ pub fn tick(
     separations.enqueue(born_step, new_seps);
     separations.prune(born_step, clock.warp());
     sim.activated.prune(born_step, clock.warp());
+    sim.solar.prune(born_step, clock.warp());
     let slice = build_slice(clock, sim, stepping, separations);
     sim.last_slice = slice.clone();
     TickOutcome::Stepped {
@@ -299,6 +303,7 @@ pub(crate) fn build_slice(
                 fuel: v.fuel_mass(),
                 throttle,
                 vessel_index: i as u32,
+                is_payload_unit: v.is_payload_unit,
                 rcs_rot_x,
                 rcs_rot_y,
                 rcs_rot_z,
@@ -414,6 +419,7 @@ pub(crate) fn build_slice(
         // 级段激活事件 TTL 快照（payload_satbus R-6）：窗口内每片重发，消费端
         // 按 (born_t_ms, stage) 去重——与 separated_events 完全同构。
         stage_activated_events: sim.activated.telem(clock),
+        solar_events: sim.solar.telem(clock),
         launchpad: LaunchpadTelem {
             lat_deg: lat,
             lng_deg: lng,

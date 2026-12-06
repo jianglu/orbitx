@@ -379,6 +379,64 @@ fn wb16_stage_activated_event_proto_mapping() {
     assert_eq!(st.rcs_lin_z, 1.0);
 }
 
+/// v8 solar：`(born_t_ms, stage, deploy)` 形态冻结——to_proto 映射字段一一对
+/// 应 + serde 往返无损 + 剥键 default 兼容（与 stage_activated 同纪律）。
+#[test]
+fn solar_event_proto_mapping_and_serde_compat() {
+    let mut s = mem::Slice::default();
+    s.solar_events = vec![
+        mem::SolarEventTelem {
+            born_t_ms: 42,
+            stage: "P1".into(),
+            deploy: true,
+        },
+        mem::SolarEventTelem {
+            born_t_ms: 99,
+            stage: "P1".into(),
+            deploy: false,
+        },
+    ];
+    // mem → proto 字段一一对应（快照原样保留；runtime 队列已按 (stage, deploy)
+    // 去重，协议层不再合并）。
+    let p = s.to_proto();
+    assert_eq!(p.solar_events.len(), 2);
+    assert_eq!(p.solar_events[0].born_t_ms, 42);
+    assert_eq!(p.solar_events[0].stage, "P1");
+    assert!(p.solar_events[0].deploy);
+    assert!(!p.solar_events[1].deploy);
+
+    // serde 往返无损。
+    let json = serde_json::to_string(&s).expect("序列化");
+    let back: mem::Slice = serde_json::from_str(&json).expect("往返解析");
+    assert_eq!(back.solar_events.len(), 2);
+    assert_eq!(back.solar_events[1].stage, "P1");
+    assert!(!back.solar_events[1].deploy);
+
+    // 剥键（旧读方口径）→ default 空，零迁移零回归。
+    let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    v.as_object_mut().unwrap().remove("solar_events");
+    let stripped: mem::Slice = serde_json::from_value(v).expect("剥键可解析");
+    assert!(stripped.solar_events.is_empty(), "缺省 = 空事件队列");
+}
+
+/// Inbound ReleasePayload 命令往返（inbound oneof kind = 9 占号；无参数消息）。
+#[test]
+fn inbound_round_trip_release_payload() {
+    let msg = Inbound {
+        payload: Some(inbound::Payload::Input(InputCmd {
+            kind: Some(input_cmd::Kind::ReleasePayload(ReleasePayload {})),
+        })),
+    };
+    let bytes = encode_message(&msg);
+    let back = decode_inbound(&bytes).unwrap();
+    match back.payload {
+        Some(inbound::Payload::Input(InputCmd {
+            kind: Some(input_cmd::Kind::ReleasePayload(_)),
+        })) => {}
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 /// Inbound Jettison 命令往返（inbound oneof kind = 8 占号；无参数消息）。
 #[test]
 fn inbound_round_trip_jettison() {

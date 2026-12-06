@@ -391,6 +391,7 @@ pub(crate) fn flight_input(cmd: &InputCmd) -> FlightInput {
         },
         InputCmd::Separate => FlightInput::Separate,
         InputCmd::Jettison => FlightInput::Jettison,
+        InputCmd::ReleasePayload => FlightInput::ReleasePayload,
         InputCmd::SetGravityTurn { enabled } => FlightInput::SetGravityTurn { enabled: *enabled },
         InputCmd::WorkflowIgnite => FlightInput::WorkflowIgnite,
         InputCmd::SetRcsEnabled { enabled } => FlightInput::SetRcsEnabled { enabled: *enabled },
