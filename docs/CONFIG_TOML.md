@@ -107,7 +107,7 @@ API：`RocketConfig::from_toml_str` / `to_toml_string` / `from_file` / `to_file`
 | `tidaldamp` | float | 否 | — | `0` | 重力梯度阻尼（Orbiter `tidaldamp`） |
 | `structural` | 表 | 否 | — | 缺省不判定 | 结构承载能力（PLAN_2）：`max_dynamic_pressure_pa`/`max_temp_k`/`max_load_accel_mps2`/`max_touchdown_dv_mps`，投影端逐维聚合；判据见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) |
 | `thermal` | 表 | 否 | — | 运行时默认涂层 | 级蒙皮热涂层（空间热平衡，schema 2 不变）：`solar_absorptivity` / `emissivity` / `areal_heat_capacity_j_m2k`，投影端按级内零件面积加权聚合（整流罩遮蔽罩内载荷）；见 [`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §3 |
-| `rcs_max_thrust_n` | float? | 否 | N | 缺省省略（= 无 RCS） | 级默认 RCS 布局总推力（payload_satbus 契约，additive 可选）：非缺省时 runtime 装配后对该级调 `add_default_rcs(vessel, size, max_thrust)`——6 旋转每台 max/2 + 6 平移每台 max/6、Isp 220 s 固定、位置由 size 公式化；`size` = 该级 `geometry.max_radius_m` 回退 `radius`（与 Godot 喷口镜像同源）。注入不经 `stage_spec_from_config`；注入后 `caps.rcs_groups` 自动投影；受 `rcs_enabled` 门控（缺省关，不误耗燃料） |
+| `rcs_thrusters[]` | 表数组? | 否 | — | 缺省省略（= 无 RCS） | **声明数据驱动 RCS**（payload_satbus 契约 v1.4；`rcs_max_thrust_n` 标量退役——「物理 = 外观单一真相源」，公式注入退役）。每项 `{pos: [f64;3], dir: [f64;3], thrust_n: float, role: RcsRole}`：喷口位置/推力方向（级体坐标，m/单位向量）、单喷口推力 [N]、role 组语义（冻结 12 枚举 `pitch_up`/`pitch_down`/`yaw_left`/`yaw_right`/`bank_left`/`bank_right`/`lin_x+`/`lin_x-`/`lin_y+`/`lin_y-`/`lin_z+`/`lin_z-`）。runtime 装配构造后每项 `Thruster::new(pos, dir, thrust_n, Isp 220)` + 按 role 映射组（同组多喷口合法）；受 `rcs_enabled` 门控（缺省关，不误耗燃料）。数据源 = RcsComponent v2 `nozzles[]` / `rcs_nozzles.json`；含已退役键的旧档按未知键忽略 |
 | `is_fairing_shell` | bool | 否 | — | `false` | 该级是罩瓣级（payload_satbus 契约，true 才写出）：消费方 = 结构遮蔽判定（[`STRUCTURAL_FAILURE.md`](STRUCTURAL_FAILURE.md) §2.5）/ 功能口投影 / `jettison_all` 目标解析 |
 | `is_payload_unit` | bool | 否 | — | `false` | 该级是载荷体级（payload_satbus v8 分体契约，true 才写出）：消费方 = 释放载荷目标解析（`release_payload` M3 首个）/ 焦点迁移 ∧ RCS 激活翻沿（M7）/ 帆板驱动目标（全局首个）/ 功能口投影（v1.5 ∨ 罩瓣）/ 独立体身份（对接 P1.4c 预留）；导出端由 `PayloadUnit` 分体声明（`unit_id`）扩拆投影 |
 | `cd_mach` | `[[mach, cd], …]` | 否 | — | 运行时默认火箭表 | 轴向阻力 Cd(M) 查表；有表或 `lifting_surfaces` 时走火箭气动路径（见 [`AERO.md`](AERO.md)） |
@@ -202,7 +202,8 @@ cd_mach = [[0.0, 0.35], [1.1, 0.9], [2.5, 0.5]]
 structural = { max_dynamic_pressure_pa = 45000.0, max_temp_k = 450.0, max_load_accel_mps2 = 19.2, max_touchdown_dv_mps = 6.0 }
 ```
 
-载荷模块级则带 `rcs_max_thrust_n = 900.0`（RCS 注入入口，见 StageConfig 表）。
+载荷模块级带 `rcs_thrusters[]` 声明喷口（RCS 消费入口，见 StageConfig 表；
+数据源 RcsComponent v2 `nozzles[]` / `rcs_nozzles.json` 40 项 8pod×5）。
 
 ### 约定
 

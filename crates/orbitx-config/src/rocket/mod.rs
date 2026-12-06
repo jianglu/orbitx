@@ -238,16 +238,17 @@ pub struct StageConfig {
     /// 级蒙皮热涂层（空间热平衡；面积加权有效值）。缺省 = 运行时模块默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<SkinThermalConfig>,
-    /// 级默认 RCS 布局总推力 [N]（payload_satbus 键名契约，架构文档 §2.1；
-    /// additive 可选，旧档缺省省略 = None = 该级无 RCS，行为逐位不变）。
-    /// 非 None 时 runtime 在装配后对该级 vessel 调
-    /// `add_default_rcs(vessel, size, max_thrust)`（rcs/mod.rs：6 旋转每台
-    /// max/2 + 6 平移每台 max/6、Isp 220 s 固定、位置由 size 公式化）；
-    /// `size` = 该级几何径向特征尺寸（`geometry.max_radius_m` 回退 `radius`，
-    /// 与 Godot 喷口镜像同源）。注入不经 `stage_spec_from_config`（§4.8，
-    /// 其保持零改动）。
+    /// 声明数据驱动 RCS 喷口列表（payload_satbus 契约 v1.4，架构文档 §2.1；
+    /// additive 可选，缺省省略 = None = 该级无 RCS，行为逐位不变）。
+    /// **v1.4 用户裁决：物理 = 外观单一真相源**——`rcs_max_thrust_n` 标量
+    /// 公式注入退役，每喷口显式声明 `{pos, dir, thrust_n, role}`（级体坐标，
+    /// m / 单位向量 / N / role 组语义）。数据源 = RcsComponent v2 `nozzles[]`
+    /// / `rcs_nozzles.json`（schema `simrocket.rcs_nozzles/3`，40 项 8pod×5）。
+    /// orbitx 消费：装配构造后每项 `Thruster::new(pos, dir, thrust_n, Isp 220)`
+    /// + 按 role 映射 `ThrusterGroupType` 分组（同组多喷口合法），§4.8。
+    /// 旧档含已退役键 `rcs_max_thrust_n` 时按 serde 未知键忽略（无 RCS）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rcs_max_thrust_n: Option<f64>,
+    pub rcs_thrusters: Option<Vec<RcsThrusterConfig>>,
     /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
     /// 消费方：① orbitx 结构遮蔽判定（§4.3 `fairing_shielded`）；
     /// ② 功能口投影；③ `jettison_all` 目标解析；④ check 工具。
@@ -260,6 +261,61 @@ pub struct StageConfig {
     /// 导出端载荷体合成级恒 true。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_payload_unit: bool,
+}
+
+/// RCS 喷口 role 组语义（payload_satbus 契约 v1.4 冻结 12 枚举，§2.1 表）。
+///
+/// 序列化字面量 = 契约左列（snake_case；平移 ± 方向以 `+`/`-` 后缀表达）。
+/// orbitx 分组 = 按 role 一一映射 `orbitx_vessel::ThrusterGroupType`
+/// （`rcs_role_to_group`，无新枚举）；轴语义（电平 +1 指向）与 §2.2 符号表
+/// 一致（v1.2 力矩翻向由声明 role 语义承载）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RcsRole {
+    /// 俯仰上（rot_y +；映射 `AttPitchUp`）。
+    PitchUp,
+    /// 俯仰下（rot_y −；映射 `AttPitchDown`）。
+    PitchDown,
+    /// 偏航左（rot_z −；映射 `AttYawLeft`）。
+    YawLeft,
+    /// 偏航右（rot_z +；映射 `AttYawRight`）。
+    YawRight,
+    /// 滚转左（rot_x −；映射 `AttBankLeft`）。
+    BankLeft,
+    /// 滚转右（rot_x +；映射 `AttBankRight`）。
+    BankRight,
+    /// 平移 +X（映射 `AttRight`）。
+    #[serde(rename = "lin_x+")]
+    LinXPlus,
+    /// 平移 −X（映射 `AttLeft`）。
+    #[serde(rename = "lin_x-")]
+    LinXMinus,
+    /// 平移 +Y（映射 `AttUp`）。
+    #[serde(rename = "lin_y+")]
+    LinYPlus,
+    /// 平移 −Y（映射 `AttDown`）。
+    #[serde(rename = "lin_y-")]
+    LinYMinus,
+    /// 平移 +Z（映射 `AttForward`）。
+    #[serde(rename = "lin_z+")]
+    LinZPlus,
+    /// 平移 −Z（映射 `AttBack`）。
+    #[serde(rename = "lin_z-")]
+    LinZMinus,
+}
+
+/// 单喷口声明（`rcs_thrusters[]` 元素，v1.4）：位置/推力方向为**级体坐标**，
+/// `thrust_n` 单喷口推力 [N]，`role` 组语义（12 枚举）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RcsThrusterConfig {
+    /// 喷口位置 [m]（级体坐标）。
+    pub pos: [f64; 3],
+    /// 推力方向（级体坐标单位向量）。
+    pub dir: [f64; 3],
+    /// 单喷口真空推力 [N]。
+    pub thrust_n: f64,
+    /// role 组语义（12 枚举，§2.1 表）。
+    pub role: RcsRole,
 }
 
 /// 级蒙皮热涂层参数（投影端按级内零件面积加权聚合；空间热平衡用）。

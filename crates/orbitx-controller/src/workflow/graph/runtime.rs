@@ -299,6 +299,8 @@ impl GraphWorkFlow {
         self.target =
             TargetController::new(crate::target::TargetMode::VerticalHold { throttle: 0.0 });
         self.last_throttle = 0.0;
+        self.rcs_written.clear();
+        self.activated_events.clear();
     }
 }
 

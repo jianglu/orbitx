@@ -38,14 +38,29 @@ fn default_rcs_layout_12_thrusters() {
     );
 }
 
-/// 六旋转组力矩方向断言（2026-12-04 力矩方向修复的封堵网洞；正确叉乘序
-/// τ = r×F，原测试 F×r 顺序颠倒恰好掩盖了「六组力矩同号 → 单向执行器」
-/// 的移植退化）。组语义：俯仰→X 轴、偏航→Y 轴、滚转→Z 轴，正/负组力矩
-/// 反向成对——每轴双向可执行。
+/// 六旋转组力矩方向断言（**v1.4 声明口径**；正确叉乘序 τ = r×F 的封堵网洞
+/// 价值保留——原测试 F×r 顺序颠倒恰好掩盖了「六组力矩同号 → 单向执行器」
+/// 的移植退化）。经 [`add_declared_rcs`] 以声明数据构造六旋转喷口（经典
+/// 对称位 + v1.2 翻向 dir），断言 role 语义：俯仰→X 轴、偏航→Y 轴、滚转→Z 轴，
+/// 正/负组力矩反向成对——每轴双向可执行（`add_default_rcs` 公式注入已退役，
+/// 方向语义由声明 role 数据承载，本测为构造通路的语义守卫）。
 #[test]
 fn rcs_rotation_groups_torque_directions() {
-    let v = make_vessel_with_rcs();
-    // (组, 主导轴, 期望符号)：修复后布局
+    use orbitx_config::{RcsRole, RcsThrusterConfig};
+    // 声明：六旋转喷口（经典对称位；dir 即推力方向，v1.2 翻向语义）。
+    let nozzles = vec![
+        RcsThrusterConfig { pos: [0.0, 0.0, 5.0], dir: [0.0, 1.0, 0.0], thrust_n: 450.0, role: RcsRole::PitchUp },
+        RcsThrusterConfig { pos: [0.0, 0.0, -5.0], dir: [0.0, 1.0, 0.0], thrust_n: 450.0, role: RcsRole::PitchDown },
+        RcsThrusterConfig { pos: [0.0, 0.0, 5.0], dir: [-1.0, 0.0, 0.0], thrust_n: 450.0, role: RcsRole::YawLeft },
+        RcsThrusterConfig { pos: [0.0, 0.0, -5.0], dir: [-1.0, 0.0, 0.0], thrust_n: 450.0, role: RcsRole::YawRight },
+        RcsThrusterConfig { pos: [5.0, 0.0, 0.0], dir: [0.0, 1.0, 0.0], thrust_n: 450.0, role: RcsRole::BankLeft },
+        RcsThrusterConfig { pos: [-5.0, 0.0, 0.0], dir: [0.0, 1.0, 0.0], thrust_n: 450.0, role: RcsRole::BankRight },
+    ];
+    let mut v = make_vessel_with_rcs();
+    v.thrusters.clear();
+    v.thruster_groups.clear();
+    add_declared_rcs(&mut v, &nozzles);
+    // (role 组, 主导轴, 期望符号)：声明布局力矩语义
     // PitchUp(z=+s,+Y)→−X / PitchDown(z=−s,+Y)→+X
     // YawLeft(z=+s,−X)→−Y / YawRight(z=−s,−X)→+Y
     // BankLeft(x=+s,+Y)→+Z / BankRight(x=−s,+Y)→−Z
@@ -100,6 +115,37 @@ fn rcs_rotation_groups_torque_directions() {
             "{pos:?} 与 {neg:?} 力矩应反向成对：{tp:?} vs {tn:?}"
         );
     }
+}
+
+/// 声明构造多喷口分组（v1.4）：同 role 多喷口 = 组内多成员 + Σ 推力；
+/// 未声明 role 不建组；声明台数 = 构造台数。
+#[test]
+fn declared_rcs_multi_nozzle_grouping() {
+    use orbitx_config::{RcsRole, RcsThrusterConfig};
+    let mut v = make_vessel_with_rcs();
+    v.thrusters.clear();
+    v.thruster_groups.clear();
+    let nozzles = vec![
+        RcsThrusterConfig { pos: [0.0, 0.0, 5.0], dir: [0.0, 1.0, 0.0], thrust_n: 100.0, role: RcsRole::PitchUp },
+        RcsThrusterConfig { pos: [0.5, 0.0, 5.0], dir: [0.0, 1.0, 0.0], thrust_n: 50.0, role: RcsRole::PitchUp },
+        RcsThrusterConfig { pos: [1.0, 0.0, 0.0], dir: [1.0, 0.0, 0.0], thrust_n: 30.0, role: RcsRole::LinXPlus },
+    ];
+    add_declared_rcs(&mut v, &nozzles);
+    assert_eq!(v.thrusters.len(), 3, "构造台数 = 声明条数");
+    assert_eq!(v.thruster_groups.len(), 2, "pitch_up 并 1 组 + lin_x+ 1 组");
+    let up = v
+        .thruster_groups
+        .iter()
+        .find(|g| g.group_type == ThrusterGroupType::AttPitchUp)
+        .unwrap();
+    assert_eq!(up.thruster_indices, vec![0, 1]);
+    assert!((up.max_thrust_sum - 150.0).abs() < 1e-12, "组推力 = 声明 Σ");
+    assert!(
+        v.thruster_groups
+            .iter()
+            .all(|g| g.group_type != ThrusterGroupType::AttBack),
+        "未声明 role 不建组"
+    );
 }
 
 #[test]
