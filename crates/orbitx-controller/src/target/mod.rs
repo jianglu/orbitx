@@ -450,12 +450,6 @@ impl Controller for TargetController {
             // 角死区内清零需求（Hold 面收敛后 ω_des=0 → 持续刹车至静默，无抖振）。
             let nz = |v: f64| if v.abs() <= RCS_ANGLE_DEADZONE { 0.0 } else { v };
             let omega = base.omega();
-            let v = base.vessel();
-            let (ts_p, ts_y, ts_b) = (
-                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Pitch),
-                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Yaw),
-                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Bank),
-            );
             let lvl = |need: f64, w: f64, ts: f64| -> f64 {
                 let w_des = (RCS_K * nz(need)).clamp(-RCS_W_MAX, RCS_W_MAX);
                 let w_err = w_des - w;
@@ -465,7 +459,26 @@ impl Controller for TargetController {
                     ts * w_err.signum()
                 }
             };
+            // t_sign 按**组所属体**实测（RCS 组可属非活跃体——如释放前的载荷体；
+            // 用活跃体测会全 0 → 电平全零）。同体同轴算一次缓存。
             for id in group_ids.iter() {
+                // t_sign 按**组所属体**实测（RCS 组可属非活跃体——如释放前的
+                // 载荷体；用活跃体测会全 0 → 电平全零）。先只读收集三轴符号，
+                // 再写电平（免 &mut 冲突）。
+                let Some(g) = base
+                    .caps()
+                    .rcs_groups
+                    .iter()
+                    .find(|g| g.id == *id)
+                else {
+                    continue;
+                };
+                let Some(gv) = base.vessel_at(g.vessel_index) else {
+                    continue;
+                };
+                let ts_p = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Pitch);
+                let ts_b = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Bank);
+                let ts_y = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Yaw);
                 base.set_rcs(id, RotAxis::Pitch, lvl(need_x, omega.x, ts_p));
                 base.set_rcs(id, RotAxis::Bank, lvl(need_z, omega.z, ts_b));
                 base.set_rcs(id, RotAxis::Yaw, lvl(need_y, omega.y, ts_y));

@@ -71,6 +71,10 @@ impl<'a> BaseController<'a> {
     pub(crate) fn vessel(&self) -> &orbitx_vessel::Vessel {
         &self.asm.vessels[self.vi()]
     }
+    /// 按下标取 vessel（RCS 组可属非活跃体——符号须按组所属体实测）。
+    pub(crate) fn vessel_at(&self, idx: usize) -> Option<&orbitx_vessel::Vessel> {
+        self.asm.vessels.get(idx)
+    }
     /// 本体参考 vessel 的体轴（world 系）：`(x, y, z)` = `state.r` 列。
     pub fn body_axes(&self) -> (Vec3, Vec3, Vec3) {
         let r = self.asm.vessels[self.vi()].state.r;
