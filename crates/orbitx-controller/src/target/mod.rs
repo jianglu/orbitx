@@ -407,19 +407,20 @@ impl Controller for TargetController {
             None => base.apply_tvc_stack(pitch_t, yaw_t, dt),
         }
 
-        // RCS 姿态参与段：开关开启且船有 RCS 组时，按姿态误差驱动 RCS 三轴辅助
-        // 收敛（bang-bang 满档 + 死区）。roll 仅 RCS 可执行（无差动矢量/气动翼）。
-        // 误差 = 目标 − 当前角（attitude_errors 返回当前偏角非差值）；roll 差按
-        // ±π wrap。组为空时无操作（无 RCS 设施 → 只有 TVC 生效）。
+        // RCS 姿态参与段（2026-12-07 级联位置→速率环重写，Orbiter 姿态环同构）：
+        // need = 体轴剩余旋转分量（rad）：pitch/yaw 取 nose_dir_error 的**原值**
+        // （(0,1,0)×d_body 的 X/Z 分量——本身即"需要的旋转"，无 Euler 符号歧义；
+        // TVC 槽的取反版只服务万向节符号约定）；roll 取 r_err（绕体 Y）。
+        // ω_des = clamp(K·need)；ω_err = ω_des − ω_axis（同体轴直接相减，跨约定
+        // 零映射）；level = t_sign(axis)·sign(ω_err)——t_sign 运行时实测
+        // （killrot::axis_pos_level_torque_sign 组净力矩投影），布局变化自校准。
+        // 旧两版（纯角度 bang-bang / 相平面+手工符号）分别死于极限环与正反馈
+        // 发散（用户实测 +412/−285°/s）——本版不依赖任何手工符号推导。
         if self.rcs_enabled {
-            if std::env::var("RCS_TRACE").is_ok() {
-                tracing::warn!(
-                    "[rcs-trace] target tick RCS 段: rcs_groups={} ids={}",
-                    base.caps().rcs_groups.len(),
-                    base.caps().rcs_groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>().join(",")
-                );
-            }
-            const RCS_DEADZONE: f64 = 0.5_f64.to_radians();
+            const RCS_ANGLE_DEADZONE: f64 = 0.5_f64.to_radians();
+            const RCS_W_MAX: f64 = 0.15; // 速率限幅 [rad/s]（≈8.6°/s，RCS 温和档）
+            const RCS_K: f64 = 0.8; // 位置→速率增益 [1/s]
+            const RCS_W_DEADZONE: f64 = 0.01; // 速率死区 [rad/s]
             let mut r_err = roll_t - base.roll_angle();
             if r_err > std::f64::consts::PI {
                 r_err -= std::f64::consts::TAU;
@@ -432,60 +433,45 @@ impl Controller for TargetController {
                 .iter()
                 .map(|g| g.id.clone())
                 .collect();
-            // 方向目标：旋转矢量槽取反（TVC 槽 = 当前−目标；RCS = 目标−当前）。
-            // 角度目标：沿用 asin 读数差。
-            let (p_err, y_err) = match dir_target {
+            // need（体轴剩余旋转）：dir 路径 = nose_dir_error 原值（未取反——
+            // TVC 槽的 (−ep,−ey) 只服务万向节符号）；None 路径 = 取反 asin 差
+            //（+ωx 使 radial_body.z 减小 → p_cur 减小 → 需要的旋转 = −p_err）。
+            let (need_x, need_z) = match dir_target {
                 Some(d) => {
                     let (ep, ey) = base.nose_dir_error(d);
-                    (-ep, -ey)
+                    (ep, ey)
                 }
                 None => {
                     let (p_cur, y_cur) = base.attitude_errors();
-                    (pitch_t - p_cur, yaw_t - y_cur)
+                    (-(pitch_t - p_cur), -(yaw_t - y_cur))
                 }
             };
-            // bang-bang 相平面收敛律（2026-12-07 用户实测「瞎转/极限环」修复）：
-            // 纯角度 bang-bang 在误差穿越死区时正反全档对打 = 极限环振荡。
-            // 加 ω 阻尼判据——**只在与误差反方向（减速）时点火**：误差>0 且
-            // ω<0（正加速）才喷；ω 已正向（超速）改喷反向（刹车）；ω≈0 且
-            // 误差小 → 静默。三轴同律。ω 体体系分量按轴取（pitch=ωx/yaw=ωy/
-            // bank=ωz 字面轴——RCS 重标后各通道力矩轴已对齐）。
-            // 通道=力矩轴口径（2026-12-07 交叉驱动修复）：yaw 误差（指向修正，
-            // Z 轴旋转）写 Bank（rot_x± 组=Z 力矩）；roll 误差（绕 Y 自旋）写
-            // Yaw（rot_z± 组=Y 力矩）。ω 门控同步：yaw 门 ωz、roll 门 ωy。
-            // 旧写法（yaw→Yaw 组=Y 力矩、roll→Bank 组=Z 力矩）两通道互相泵入
-            // ωy/ωz = ROL +412°/s 发散（用户实测）。
+            let need_y = r_err;
+            // 角死区内清零需求（Hold 面收敛后 ω_des=0 → 持续刹车至静默，无抖振）。
+            let nz = |v: f64| if v.abs() <= RCS_ANGLE_DEADZONE { 0.0 } else { v };
             let omega = base.omega();
-            let (w_p, w_yaw_torque, w_bank_torque) = (omega.x, omega.y, omega.z);
+            let v = base.vessel();
+            let (ts_p, ts_y, ts_b) = (
+                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Pitch),
+                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Yaw),
+                crate::killrot::axis_pos_level_torque_sign(v, RotAxis::Bank),
+            );
+            let lvl = |need: f64, w: f64, ts: f64| -> f64 {
+                let w_des = (RCS_K * nz(need)).clamp(-RCS_W_MAX, RCS_W_MAX);
+                let w_err = w_des - w;
+                if w_err.abs() <= RCS_W_DEADZONE {
+                    0.0
+                } else {
+                    ts * w_err.signum()
+                }
+            };
             for id in group_ids.iter() {
-                let pitch_lvl = rcs_axis_level(p_err, w_p, RCS_DEADZONE);
-                base.set_rcs(id, RotAxis::Pitch, pitch_lvl);
-                let yaw_lvl = rcs_axis_level(y_err, w_bank_torque, RCS_DEADZONE);
-                base.set_rcs(id, RotAxis::Bank, yaw_lvl);
-                let bank_lvl = rcs_axis_level(r_err, w_yaw_torque, RCS_DEADZONE);
-                base.set_rcs(id, RotAxis::Yaw, bank_lvl);
+                base.set_rcs(id, RotAxis::Pitch, lvl(need_x, omega.x, ts_p));
+                base.set_rcs(id, RotAxis::Bank, lvl(need_z, omega.z, ts_b));
+                base.set_rcs(id, RotAxis::Yaw, lvl(need_y, omega.y, ts_y));
             }
         }
     }
-}
-
-/// RCS 单轴相平面 bang-bang 电平（+1/-1/0）：
-/// - |err| ≤ 死区 → 0（误差内静默，防极限环）；
-/// - err 与 ω 同号（角速度正把误差推大）→ +sign(err)（加速消除误差）；
-/// - err 与 ω 反号（正在减速）→ 0（让惯性滑行，ω 过冲再反向刹）；
-/// - ω≈0 且 |err|>死区 → +sign(err)（起步）。
-fn rcs_axis_level(err: f64, omega_axis: f64, deadzone: f64) -> f64 {
-    if err.abs() <= deadzone {
-        return 0.0;
-    }
-    let s = err.signum();
-    // 误差方向上的角速度分量：ω 同向 = 误差正在变大（加速收敛）；
-    // 反向 = 正在减速（滑行）。滑行且 ω 足够大（会在死区内停住）→ 静默。
-    let w_along = omega_axis * s;
-    if w_along < -1e-4 {
-        return 0.0; // 正在减速：让惯性滑行（防过冲对打）
-    }
-    s
 }
 
 #[cfg(test)]

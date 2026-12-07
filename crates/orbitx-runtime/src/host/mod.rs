@@ -226,6 +226,7 @@ async fn configure_wait(
                     }
                 }
                 RuntimeInbound::Session(SessionCmd::Shutdown) => {
+                    warn!("[shutdown-audit] SessionCmd::Shutdown received (pre-configure)");
                     shutdown.request();
                     return None;
                 }

@@ -75,7 +75,10 @@ fn main() {
             let flag = flag.clone();
             tokio::spawn(async move {
                 match tokio::signal::ctrl_c().await {
-                    Ok(()) => flag.request(),
+                    Ok(()) => {
+                        info!("[shutdown-audit] SIGINT received (tokio ctrl_c)");
+                        flag.request();
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "ctrl_c handler failed");
                         flag.request();

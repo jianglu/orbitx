@@ -67,6 +67,10 @@ impl<'a> BaseController<'a> {
     pub fn omega(&self) -> Vec3 {
         self.asm.vessels[self.vi()].state.omega
     }
+    /// 本体 vessel（RCS 符号自校准读布局用；crate 内）。
+    pub(crate) fn vessel(&self) -> &orbitx_vessel::Vessel {
+        &self.asm.vessels[self.vi()]
+    }
     /// 本体参考 vessel 的体轴（world 系）：`(x, y, z)` = `state.r` 列。
     pub fn body_axes(&self) -> (Vec3, Vec3, Vec3) {
         let r = self.asm.vessels[self.vi()].state.r;

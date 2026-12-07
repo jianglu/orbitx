@@ -192,7 +192,7 @@ fn pos_group_capacity(v: &Vessel, group: ThrusterGroupType) -> f64 {
 /// ROL +412°/s）。改为 Σ(正组全部喷口 r×F) 投影到**通道力矩轴**
 /// （Pitch→X、Yaw→Y、Bank→Z——通道名=力矩轴口径，与 target RCS 段
 /// 同一口径）取符号；组缺失/零投影回退 0。
-fn axis_pos_level_torque_sign(v: &Vessel, axis: RotAxis) -> f64 {
+pub(crate) fn axis_pos_level_torque_sign(v: &Vessel, axis: RotAxis) -> f64 {
     let (pos, _) = rot_groups(axis);
     let Some(g) = v.thruster_groups.iter().find(|g| g.group_type == pos) else {
         return 0.0;

@@ -143,6 +143,7 @@ impl RuntimeService {
             while let Ok(msg) = self.cmd_rx.try_recv() {
                 match msg {
                     RuntimeInbound::Session(SessionCmd::Shutdown) => {
+                        tracing::warn!("[shutdown-audit] SessionCmd::Shutdown received from client");
                         self.shutdown.request();
                     }
                     RuntimeInbound::Session(SessionCmd::Pause) => {
