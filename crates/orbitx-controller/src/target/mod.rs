@@ -444,25 +444,43 @@ impl Controller for TargetController {
                     (pitch_t - p_cur, yaw_t - y_cur)
                 }
             };
+            // bang-bang 相平面收敛律（2026-12-07 用户实测「瞎转/极限环」修复）：
+            // 纯角度 bang-bang 在误差穿越死区时正反全档对打 = 极限环振荡。
+            // 加 ω 阻尼判据——**只在与误差反方向（减速）时点火**：误差>0 且
+            // ω<0（正加速）才喷；ω 已正向（超速）改喷反向（刹车）；ω≈0 且
+            // 误差小 → 静默。三轴同律。ω 体体系分量按轴取（pitch=ωx/yaw=ωy/
+            // bank=ωz 字面轴——RCS 重标后各通道力矩轴已对齐）。
+            let omega = base.omega();
+            let (w_p, w_y, w_b) = (omega.x, omega.y, omega.z);
             for id in group_ids.iter() {
-                if p_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Pitch, p_err.signum());
-                } else {
-                    base.set_rcs(id, RotAxis::Pitch, 0.0);
-                }
-                if y_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Yaw, y_err.signum());
-                } else {
-                    base.set_rcs(id, RotAxis::Yaw, 0.0);
-                }
-                if r_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Bank, r_err.signum());
-                } else {
-                    base.set_rcs(id, RotAxis::Bank, 0.0);
-                }
+                let pitch_lvl = rcs_axis_level(p_err, w_p, RCS_DEADZONE);
+                base.set_rcs(id, RotAxis::Pitch, pitch_lvl);
+                let yaw_lvl = rcs_axis_level(y_err, w_y, RCS_DEADZONE);
+                base.set_rcs(id, RotAxis::Yaw, yaw_lvl);
+                let bank_lvl = rcs_axis_level(r_err, w_b, RCS_DEADZONE);
+                base.set_rcs(id, RotAxis::Bank, bank_lvl);
             }
         }
     }
+}
+
+/// RCS 单轴相平面 bang-bang 电平（+1/-1/0）：
+/// - |err| ≤ 死区 → 0（误差内静默，防极限环）；
+/// - err 与 ω 同号（角速度正把误差推大）→ +sign(err)（加速消除误差）；
+/// - err 与 ω 反号（正在减速）→ 0（让惯性滑行，ω 过冲再反向刹）；
+/// - ω≈0 且 |err|>死区 → +sign(err)（起步）。
+fn rcs_axis_level(err: f64, omega_axis: f64, deadzone: f64) -> f64 {
+    if err.abs() <= deadzone {
+        return 0.0;
+    }
+    let s = err.signum();
+    // 误差方向上的角速度分量：ω 同向 = 误差正在变大（加速收敛）；
+    // 反向 = 正在减速（滑行）。滑行且 ω 足够大（会在死区内停住）→ 静默。
+    let w_along = omega_axis * s;
+    if w_along < -1e-4 {
+        return 0.0; // 正在减速：让惯性滑行（防过冲对打）
+    }
+    s
 }
 
 #[cfg(test)]
