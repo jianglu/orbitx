@@ -2359,3 +2359,216 @@ fn wb16_build_slice_carries_stage_activated_events() {
     let st: orbitx_protocol::mem::StageTelem = serde_json::from_value(old_stage).unwrap();
     assert_eq!(st.rcs_rot_x, 0.0, "旧 stage 无 rcs 轴字段 → 缺省 0");
 }
+
+/// 临时诊断（RCS 无驱动定位）：声明构造 → caps 投影链验证。
+#[test]
+fn diag_declared_rcs_caps_projection() {
+    use crate::session::build_declared_rcs;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    let mk = |name: &'static str| {
+        let sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp
+    };
+    let dock = || {
+        DockPort::with_rot(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+    };
+    // 用 orbitx-config 走真实解析（含 rcs_thrusters + 轴形 role）
+    let toml = r#"
+name = "rcsdiag"
+class = "rcsdiag"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.docks]]
+pos = [0.0, 4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2000.0
+length = 6.0
+radius = 1.9
+separation_impulse = 5.0
+is_payload_unit = true
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [2.0, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+thrust_n = 60.0
+role = "lin_x+"
+[[stages.docks]]
+pos = [0.0, -3.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "S2"
+dry_mass = 500.0
+length = 4.0
+radius = 1.5
+separation_impulse = 2.0
+is_fairing_shell = true
+[[stages.docks]]
+pos = [0.0, -2.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[dock_links]]
+stage = 0
+port = 0
+remote_stage = 1
+remote_port = 0
+"#;
+    let cfg = orbitx_config::RocketConfig::from_toml_str(toml).expect("解析");
+    let stages: Vec<StageSpec> = cfg
+        .stages
+        .iter()
+        .map(orbitx_vessel::stage_spec_from_config)
+        .collect();
+    let links: Vec<(usize, usize, usize, usize)> = cfg
+        .dock_links
+        .as_ref()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+                .collect()
+        })
+        .unwrap_or_default();
+    let links: Vec<(usize, usize, usize, usize)> = cfg
+        .dock_links
+        .as_ref()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    build_declared_rcs(&mut asm, &cfg.stages);
+    for (i, v) in asm.vessels.iter().enumerate() {
+        println!(
+            "  vessel {} ({}): thrusters={} rcs_groups={}",
+            i,
+            v.name,
+            v.thrusters.len(),
+            v.thruster_groups.len()
+        );
+    }
+    let caps = ControlCapability::for_primary(&asm);
+    println!("  caps.rcs_groups = {}", caps.rcs_groups.len());
+    for g in &caps.rcs_groups {
+        println!("    {} vessel_index={}", g.id, g.vessel_index);
+    }
+    assert!(
+        !caps.rcs_groups.is_empty(),
+        "声明 RCS 构造后 caps 必须投影出 rcs_groups"
+    );
+}
+
+/// 临时诊断（RCS 无驱动定位·端到端）：带 rcs_thrusters 声明的装配 →
+/// Manual(Target) + SetRcsEnabled + 姿态偏目标 → tick 后断言
+/// 切片 stages[].rcs_rot_y 非零（驱动链端到端写出电平）。
+#[test]
+fn diag_rcs_drive_end_to_end() {
+    use crate::runtime::separation_queue::SeparationQueue;
+    use crate::runtime::tick::{self, TickOutcome};
+    use std::io::Write;
+
+    let toml = r#"
+name = "rcsdiag"
+class = "rcsdiag"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.docks]]
+pos = [0.0, 4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2000.0
+length = 6.0
+radius = 1.9
+separation_impulse = 5.0
+is_payload_unit = true
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.docks]]
+pos = [0.0, -3.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[dock_links]]
+stage = 0
+port = 0
+remote_stage = 1
+remote_port = 0
+"#;
+    let path = std::env::temp_dir().join("rcs_drive_diag_sim.toml");
+    let mut f = std::fs::File::create(&path).unwrap();
+    f.write_all(toml.as_bytes()).unwrap();
+    drop(f);
+
+    let mut queue = SeparationQueue::new();
+    let args = crate::cli::test_runtime_args(&path.to_string_lossy());
+    let session = args.load_session().unwrap();
+    let mut sim = build_sim_bundle(&session, &args.ephemeris_data).expect("bundle");
+
+    sim.control
+        .apply_input(&mut sim.asm, crate::input::InputCmd::SetRcsEnabled { enabled: true });
+    sim.control.apply_input(
+        &mut sim.asm,
+        crate::input::InputCmd::SetAttitudeAxes {
+            pitch: 8.0_f64.to_radians(),
+            yaw: 0.0,
+            roll: 0.0,
+        },
+    );
+
+    let mut clock = crate::runtime::clock::Clock::new(20);
+    let mut last_seen = 0.0_f64;
+    for _ in 0..100 {
+        let outcome = tick::tick(&mut clock, &mut sim, false, &mut queue);
+        if let TickOutcome::Stepped { slice, .. } = outcome {
+            for st in &slice.stages {
+                let lvl = st.rcs_rot_y;
+                if lvl.abs() > last_seen {
+                    last_seen = lvl;
+                }
+            }
+        }
+    }
+    assert!(
+        last_seen.abs() > 0.0,
+        "RCS 开启 + 姿态误差下，切片 rcs 电平应非零（实测 {last_seen}）——驱动链断层"
+    );
+    let _ = path;
+}

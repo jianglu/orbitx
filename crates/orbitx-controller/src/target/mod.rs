@@ -412,6 +412,13 @@ impl Controller for TargetController {
         // 误差 = 目标 − 当前角（attitude_errors 返回当前偏角非差值）；roll 差按
         // ±π wrap。组为空时无操作（无 RCS 设施 → 只有 TVC 生效）。
         if self.rcs_enabled {
+            if std::env::var("RCS_TRACE").is_ok() {
+                tracing::warn!(
+                    "[rcs-trace] target tick RCS 段: rcs_groups={} ids={}",
+                    base.caps().rcs_groups.len(),
+                    base.caps().rcs_groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>().join(",")
+                );
+            }
             const RCS_DEADZONE: f64 = 0.5_f64.to_radians();
             let mut r_err = roll_t - base.roll_angle();
             if r_err > std::f64::consts::PI {
