@@ -450,15 +450,20 @@ impl Controller for TargetController {
             // ω<0（正加速）才喷；ω 已正向（超速）改喷反向（刹车）；ω≈0 且
             // 误差小 → 静默。三轴同律。ω 体体系分量按轴取（pitch=ωx/yaw=ωy/
             // bank=ωz 字面轴——RCS 重标后各通道力矩轴已对齐）。
+            // 通道=力矩轴口径（2026-12-07 交叉驱动修复）：yaw 误差（指向修正，
+            // Z 轴旋转）写 Bank（rot_x± 组=Z 力矩）；roll 误差（绕 Y 自旋）写
+            // Yaw（rot_z± 组=Y 力矩）。ω 门控同步：yaw 门 ωz、roll 门 ωy。
+            // 旧写法（yaw→Yaw 组=Y 力矩、roll→Bank 组=Z 力矩）两通道互相泵入
+            // ωy/ωz = ROL +412°/s 发散（用户实测）。
             let omega = base.omega();
-            let (w_p, w_y, w_b) = (omega.x, omega.y, omega.z);
+            let (w_p, w_yaw_torque, w_bank_torque) = (omega.x, omega.y, omega.z);
             for id in group_ids.iter() {
                 let pitch_lvl = rcs_axis_level(p_err, w_p, RCS_DEADZONE);
                 base.set_rcs(id, RotAxis::Pitch, pitch_lvl);
-                let yaw_lvl = rcs_axis_level(y_err, w_y, RCS_DEADZONE);
-                base.set_rcs(id, RotAxis::Yaw, yaw_lvl);
-                let bank_lvl = rcs_axis_level(r_err, w_b, RCS_DEADZONE);
-                base.set_rcs(id, RotAxis::Bank, bank_lvl);
+                let yaw_lvl = rcs_axis_level(y_err, w_bank_torque, RCS_DEADZONE);
+                base.set_rcs(id, RotAxis::Bank, yaw_lvl);
+                let bank_lvl = rcs_axis_level(r_err, w_yaw_torque, RCS_DEADZONE);
+                base.set_rcs(id, RotAxis::Yaw, bank_lvl);
             }
         }
     }

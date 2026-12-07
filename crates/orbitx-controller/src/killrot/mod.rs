@@ -40,7 +40,7 @@
 //! `KillRotState` 入宿主 `SimBundle`（Default = Idle；`tick` 电平触发自动
 //! 臂控/退出）。
 
-use orbitx_math::{cross, Vec3};
+use orbitx_math::{cross, dot, Vec3};
 use orbitx_vessel::rcs::{set_attitude_rot, RotAxis, ThrusterGroupType};
 use orbitx_vessel::{Assembly, Vessel};
 
@@ -184,30 +184,39 @@ fn pos_group_capacity(v: &Vessel, group: ThrusterGroupType) -> f64 {
 
 /// 该轴**正电平**的力矩方向符号 `s_i`（体轴代数符号；+1 = 正轴 / −1 = 负轴）。
 ///
-/// 从布局读正组首喷口 `r × F` 的主导轴分量符号——与 [`axis_torque_capacity`]
-/// 同一数据源（`add_default_rcs` 实布局），不硬编码组语义。律 → level 映射
-/// 用它闭合符号（见模块注释）；默认布局下 Pitch → −1（PITCHUP 力矩 −X）、
-/// Yaw → +1（YAWRIGHT 力矩 +Y）、Bank → −1（BANKRIGHT 力矩 −Z）。
+/// 正组电平 +1 的力矩符号（**组净力矩投影**，2026-12-07 幻影轴修复）。
+///
+/// 旧启发式读正组**首个**喷口 r×F 的主导分量——单口主导分量 ≠ 组净力矩轴：
+/// 声明布局下切向环单口主导 +Z（耦合项），组净力矩却沿 Y（对侧耦合抵消、
+/// 主导项同向叠加）→ 符号读到幻影轴，阻尼方向反转 = 发散（用户实测
+/// ROL +412°/s）。改为 Σ(正组全部喷口 r×F) 投影到**通道力矩轴**
+/// （Pitch→X、Yaw→Y、Bank→Z——通道名=力矩轴口径，与 target RCS 段
+/// 同一口径）取符号；组缺失/零投影回退 0。
 fn axis_pos_level_torque_sign(v: &Vessel, axis: RotAxis) -> f64 {
     let (pos, _) = rot_groups(axis);
     let Some(g) = v.thruster_groups.iter().find(|g| g.group_type == pos) else {
         return 0.0;
     };
-    let Some(&ti) = g.thruster_indices.first() else {
-        return 0.0;
+    // 通道力矩轴：通道名 = 力矩轴（target RCS 段同口径）。
+    let axis_vec = match axis {
+        RotAxis::Pitch => Vec3::new(1.0, 0.0, 0.0),
+        RotAxis::Yaw => Vec3::new(0.0, 1.0, 0.0),
+        RotAxis::Bank => Vec3::new(0.0, 0.0, 1.0),
     };
-    let Some(t) = v.thrusters.get(ti) else {
-        return 0.0;
-    };
-    let c = cross(t.pos, t.base_dir);
-    let (ax, ay, az) = (c.x.abs(), c.y.abs(), c.z.abs());
-    if ax >= ay && ax >= az {
-        c.x.signum()
-    } else if ay >= az {
-        c.y.signum()
-    } else {
-        c.z.signum()
+    let mut net = Vec3::ZERO;
+    for &ti in &g.thruster_indices {
+        let Some(t) = v.thrusters.get(ti) else {
+            continue;
+        };
+        // 推力 = base_dir 方向 × max_thrust（约定 A，F=+dir·thrust）。
+        let f = t.base_dir * t.max_thrust;
+        net = net + cross(t.pos, f);
     }
+    let proj = dot(net, axis_vec);
+    if proj.abs() < 1e-9 {
+        return 0.0;
+    }
+    proj.signum()
 }
 
 /// KillRot 作用对象：未分离、未坠毁、未损毁且存在 RCS 旋转组的 vessel
