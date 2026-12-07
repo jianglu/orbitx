@@ -269,20 +269,29 @@ pub struct StageConfig {
 /// orbitx 分组 = 按 role 一一映射 `orbitx_vessel::ThrusterGroupType`
 /// （`rcs_role_to_group`，无新枚举）；轴语义（电平 +1 指向）与 §2.2 符号表
 /// 一致（v1.2 力矩翻向由声明 role 语义承载）。
+/// **role 字面量 = 轴形**（2026-12-05 裁定「轴形胜——声明文件唯一真相源，
+/// role=slice 键+符号零映射」；2026-12-07 修复：f14aff6 折入后本枚举仍为
+/// 语义形 `pitch_up`…，声明侧轴形 `rot_x-` 等解析即拒 = 载荷舱无法进飞行
+/// 的根因）。12 变体全部显式轴形 rename。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum RcsRole {
     /// 俯仰上（rot_y +；映射 `AttPitchUp`）。
+    #[serde(rename = "rot_y+")]
     PitchUp,
     /// 俯仰下（rot_y −；映射 `AttPitchDown`）。
+    #[serde(rename = "rot_y-")]
     PitchDown,
     /// 偏航左（rot_z −；映射 `AttYawLeft`）。
+    #[serde(rename = "rot_z-")]
     YawLeft,
     /// 偏航右（rot_z +；映射 `AttYawRight`）。
+    #[serde(rename = "rot_z+")]
     YawRight,
     /// 滚转左（rot_x −；映射 `AttBankLeft`）。
+    #[serde(rename = "rot_x-")]
     BankLeft,
     /// 滚转右（rot_x +；映射 `AttBankRight`）。
+    #[serde(rename = "rot_x+")]
     BankRight,
     /// 平移 +X（映射 `AttRight`）。
     #[serde(rename = "lin_x+")]

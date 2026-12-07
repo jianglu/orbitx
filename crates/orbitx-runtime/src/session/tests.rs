@@ -2035,7 +2035,7 @@ separation_impulse = 2.0
 pos = [0.0, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_up"
+role = "rot_y+"
 [[stages.rcs_thrusters]]
 pos = [2.0, 0.0, 0.0]
 dir = [1.0, 0.0, 0.0]
@@ -2078,17 +2078,17 @@ separation_impulse = 2.0
 pos = [0.0, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_up"
+role = "rot_y+"
 [[stages.rcs_thrusters]]
 pos = [0.0, -3.0, -1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_down"
+role = "rot_y-"
 [[stages.rcs_thrusters]]
 pos = [0.5, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 80.0
-role = "pitch_up"
+role = "rot_y+"
 [[stages.rcs_thrusters]]
 pos = [2.0, 0.0, 0.0]
 dir = [1.0, 0.0, 0.0]
@@ -2192,7 +2192,7 @@ separation_impulse = 2.0
 pos = [0.0, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_up"
+role = "rot_y+"
 [[stages.tanks]]
 id = 0
 max_mass = 1000.0
@@ -2250,22 +2250,22 @@ inertia = [1.0, 1.0, 1.0]
 pos = [0.0, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_up"
+role = "rot_y+"
 [[stages.rcs_thrusters]]
 pos = [0.0, 3.0, -1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "pitch_down"
+role = "rot_y-"
 [[stages.rcs_thrusters]]
 pos = [1.9, 3.0, 0.0]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "bank_left"
+role = "rot_x-"
 [[stages.rcs_thrusters]]
 pos = [-1.9, 3.0, 0.0]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
-role = "bank_right"
+role = "rot_x+"
 "#,
     )
     .unwrap();
