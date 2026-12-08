@@ -134,18 +134,27 @@ pub fn release_payload(asm: &mut Assembly) -> Result<Vec<usize>, &'static str> {
     }) else {
         return Ok(Vec::new()); // 幂等：无已挂载荷 = 空操作
     };
-    let (payload_id, port, sep) = {
+    let (port, sep, host_dock) = {
         let v = &asm.vessels[idx];
         let port = v
             .docks
             .iter()
             .position(|d| d.connected_to.is_some())
             .ok_or("PAYLOAD_NOT_DOCKED")?;
-        (v.id, port, v.separation_impulse)
+        let host_dock = v.docks[port].connected_to.ok_or("PAYLOAD_NOT_DOCKED")?;
+        (port, v.separation_impulse, host_dock)
     };
-    // 焦点迁移（undock 前切 active；undock keep 侧 = 含 active 分量）
+    // **从宿主侧 undock**（2026-12-08 真机实证修复「S1 上飞穿载荷」）：
+    // undock 分离方向恒取 `−idx.docks[port].dir`，隐含约定「leave = idx 侧」
+    // ——以载荷为 idx 时 active=载荷使 keep=载荷侧、leave=宿主栈违约，宿主栈
+    // 拿 +dir（朝载荷）上飞穿载荷、载荷反被推向旧栈（相对合拢 vsep）。宿主
+    // 口 dir 指向载荷（外侧），leave=宿主栈沿 −dir 下离、载荷反冲远离，方向
+    // 归正。sep 仍读载荷级 separation_impulse；keep/leave 两侧集合与质量分配
+    // 角色不变（leave=宿主栈），返回值仍 = 拆走侧旧栈下标列表。
+    let (host_id, host_port) = host_dock;
+    // 焦点迁移（undock 前切 active；undock keep 侧 = 含 active 分量 → 载荷）
     asm.active = idx;
-    Ok(asm.undock(payload_id, port, sep))
+    Ok(asm.undock(host_id, host_port, sep))
 }
 
 #[cfg(test)]
