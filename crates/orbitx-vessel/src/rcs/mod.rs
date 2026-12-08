@@ -101,11 +101,26 @@ pub fn rcs_role_to_group(role: orbitx_config::RcsRole) -> ThrusterGroupType {
 /// （R-7.2 零改动口径）；声明推进器天然吃 vessel 级内罐池（R-8.3 构造成立）。
 pub fn add_declared_rcs(vessel: &mut Vessel, nozzles: &[orbitx_config::RcsThrusterConfig]) {
     let base_idx = vessel.thrusters.len();
+    // 推进剂锚点（2026-12-07 神舟推进舱精化，用户裁定跟锚点）：神舟 RCS 实为
+    // **单组元肼**（astronautica + 灰机wiki 双证：返回舱「无水肼浓度检测」），
+    // Isp ≈220 s [推算口径]——恰回原硬编码值。独立供给结构类比成立（独立肼池
+    // + 高压气瓶挤压，与主推双组元池物理隔离）；气量由每级 `rcs_gas_kg` 独立
+    // 承载（标定 = runs/SZ_PROP_CALIB/，工程定值 50 kg）。
     let rcs_isp = 220.0;
     for nz in nozzles {
+        // 坐标系装载边界（2026-12-07 RCS_FRAME_AUDIT 裁定，与 vessel.rs dock 边界
+        // 同待遇同形式）：sim.toml 的 rcs_thrusters pos/dir 由导出器按 **Godot 右手
+        // 系**（设计根系）写出，orbitx 体架为**左手系**——横向数字直读即镜像
+        // （dock 抛罩视觉交叉同根因；此前「role 成对对称掩盖 + 另行审计」欠账在此
+        // 收口）。pos/dir 的 z 分量在此翻转（S·v·S 向量形式）= 单一边界装载。
+        // 对闭环层零影响：组主导力矩轴镜像不变，力矩符号由
+        // `killrot::axis_pos_level_torque_sign` 运行端实测自校准；开环语义
+        // （lin_z 平移方向、puff 喷口↔受力点对应、冻结符号表单一约定）由此对齐
+        // 设计意图。机器定值：sim-rocket/docs/collab/payload_satbus/runs/
+        // RCS_FRAME_AUDIT/audit_result.json（恒等式 cross(S·p,S·F)=−S·cross(p,F)）。
         vessel.thrusters.push(Thruster::new(
-            Vec3::new(nz.pos[0], nz.pos[1], nz.pos[2]),
-            Vec3::new(nz.dir[0], nz.dir[1], nz.dir[2]),
+            Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]),
+            Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]),
             nz.thrust_n,
             rcs_isp,
         ));

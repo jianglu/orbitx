@@ -47,16 +47,25 @@ pub fn roll_angle(state: &StateVectors) -> f64 {
         if east.length() < 1e-9 {
             return 0.0;
         }
-        return roll_about_body_y(state.r, east.unit());
+        return roll_about_body_y(state.r, east.unit(), Vec3::ZERO);
     }
-    roll_about_body_y(state.r, east.unit())
+    let up = pos * (1.0 / r_mag);
+    let north = cross(east, up); // 与 nose_dir_from_az_el 同式（正交单位参考）
+    roll_about_body_y(state.r, east.unit(), north)
 }
 
-fn roll_about_body_y(r: Matrix3, east: Vec3) -> f64 {
+/// 滚转角（体架相对 `primary` 参考）。参考退化（机头 ∥ primary，如轨下顺行
+/// 机头沿东）修复（2026-12-08）：旧硬回 0.0 = 假误差注入（滚转通道误喷）——
+/// 改用 `fallback` 参考（北向）重投影：穿越瞬间一次 90° 相位移的有效跳变，
+/// 取代持续假误差。双退化（竖直机头——主路径 east 分支已挡）仍回 0.0。
+fn roll_about_body_y(r: Matrix3, primary: Vec3, fallback: Vec3) -> f64 {
     let body_x = mul(r, Vec3::new(1.0, 0.0, 0.0));
     let body_y = mul(r, Vec3::new(0.0, 1.0, 0.0));
     let body_z = mul(r, Vec3::new(0.0, 0.0, 1.0));
-    let mut refr = east - body_y * dot(east, body_y);
+    let mut refr = primary - body_y * dot(primary, body_y);
+    if refr.length() < 1e-9 {
+        refr = fallback - body_y * dot(fallback, body_y);
+    }
     if refr.length() < 1e-9 {
         return 0.0;
     }

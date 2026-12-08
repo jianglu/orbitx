@@ -117,9 +117,21 @@ pub trait WorkFlow {
 
 `TargetController` 不 own caps（caps 由 Runtime/WorkFlow 拥有，避免 tick 时 `&mut self` 与 `base.caps()` 借用冲突），只 own 算法状态。caps 变化由拥有者换，`TargetController` 经 `base` 观察新 caps，算法状态保留。
 
+### RCS 参与（TargetController，Godot R 键开关）——反指大角机动（2026-12-08）
+
+**反指大角翻转机动**：机头-目标夹角 > 150°（`nose_dir_error` 反指邻域病态——误差方向随滚转 1:1 旋转 + 逐轴 clamp 方向塌缩 = 持续摆动，2026-12-08 真机载荷级实锤：目标/机头夹角 178° 时环路永不收敛）进入**单通道梯形剖面翻转**：速率 `min(RCS_FLIP_W_MAX=0.3 rad/s, K·angle_remaining)`——远段恒速 0.3（plant 横向 α 支撑，178° ~15 s）、近段比例减速（<5° 退出时残速 ≈ K×5° 与常规环匹配 = **无过冲回摆**）；通道 = 世界系最小旋转轴 `cross(nose, d̂)`（≈180° 退化回退 d̂ 垂直分量 → 再退化体 +X，同 π 分支约定）的**体架分量最大通道**，**其余两通道速率制动**（wd=0）；退出 < 5° 交回常规级联。单轴旋转 = 主轴旋转（对称惯量欧拉耦合为零）+ 制动轴阻尼 = 稳定；世界系轴 + 体架单通道 = 无漂移互相喂送（多通道跟踪世界轴实测离轴翻滚，已弃）。
+
+**左手运动学 Sense 修正（同日，三重机器实证）**：RCS 兜底 need 的 ep/ey（`nose_dir_error` 右手分解约定）相对实际左手旋转 Sense **反号**——实证：①翻转 ω.x>0 使夹角 180→4.9 收敛 ②退出后按旧符号 ω.x<0 发散（pitch_now −4.9→−34）③线性化 d(pitch)/dt=−ω.x。dir 路径取 **(−ep,−ey)**（与 TVC `apply_tvc_stack_dir` 同款——旧注「只服务万向节符号」系误诊，实为运动学 Sense 修正，TVC/GD 两路径同需）；roll 同修（机器验证 d(roll_angle)/dt=−ω.y ⇒ 闭合需 ω.y=−K·err）。None 路径（PitchTo CLI）的 −(pitch_t−p_cur) 已是修正后符号（保持）。滚转误差**连续化锁存**（roll_err_cont）：wrap(±180) 边界符号歧义防抖——本帧连续误差 = 上帧连续误差 + wrap(本帧原始差)，翻转后滚转读数恰落 ±180 的长路径续航不换向。
+
 ### RCS 参与（TargetController，Godot R 键开关）
 
-`TargetController.set_rcs_enabled(bool)`（`InputCmd::SetRcsEnabled`）控制叠加的 RCS 姿态通道，与 TVC 目标值**无关**（WASDQE 恒写 TVC 目标）。tick 末段：开关开 **且** `caps.rcs_groups` 非空时，按姿态误差 bang-bang 驱动——误差 = 目标角 − 当前角（`attitude_errors()` 返回**当前角**，非差值；roll 差做 ±π wrap），死区 0.5°，出死区按符号满档 `set_rcs(group_id, RotAxis, ±1)`，入死区清 0。三轴各一组同档；**roll 仅 RCS 可执行**（无差动矢量/气动翼）。开关关或无组时全 0（`RotAxis::{Pitch, Yaw, Bank}`——滚转叫 Bank，见 `orbitx-vessel/src/rcs`）。
+`TargetController.set_rcs_enabled(bool)`（`InputCmd::SetRcsEnabled`）控制叠加的 RCS 姿态通道。**2026-12-07 语义定稿（级联位置→速率环 + 比例电平 + TVC 主仲裁，重写三轮收敛史：纯角度 bang-bang 死极限环 → 相平面+手工符号正反馈发散（实测 ROL +412/−285°/s）→ 现版运行端符号自校准）**：
+
+- **仲裁（TVC 主，RCS 专滚转 + 兜底）**：`tvc::stack_has_authority`（lit 集内存在 `max_gimbal>0` 且推力>0 引擎，与 TVC 执行链同口径）为真 → pitch/yaw 两轴归 TVC，RCS 仅驱动滚转（Yaw 通道 = 绕体 +Y，TVC 无滚转执行机构）；TVC 不可用（熄火/无矢量/无组）→ RCS 三轴兜底。
+- **级联环**：need = 体轴剩余旋转分量（pitch/yaw 取 `nose_dir_error` 原值 / roll 取 ±π wrap 差）；`ω_des = clamp(K·need, ±W_MAX)`（K=0.8 /s、W_MAX=0.15 rad/s ≈8.6°/s）；速率死区 0.01 rad/s；**比例电平** `level = t_sign(axis)·clamp(w_err/W_SAT, ±1)`（W_SAT=0.25 rad/s）——替换旧 ±1 满档 bang-bang（死区边缘全档脉冲互咬 = 抖振根源）。
+- **符号自校准**：`t_sign = killrot::axis_pos_level_torque_sign(gv, axis)` 按组所属体实测组净力矩投影符号（Pitch→X、Yaw→Y、Bank→Z，通道名=力矩轴口径），声明布局变化零重推导。注意 **2026-12-07 RCS 喷口装载 z 翻转**（`add_declared_rcs` 边界，dock 同待遇）：组物理力矩符号相对声明系翻转，由自校准吸收；slice 回显符号相应镜像（03 §2.2 已按翻转后机器定值重冻结）。
+- **开关关或无组时三轴全 0**——每 tick 显式清零（旧版 skip 会让末次电平锁存喷口持续点火，已修）。
+- 手动 RCS **无平移（lin）通道**：协议无 lin 命令、键位未绑（Orbiter 数值键盘平移无对应物；物理层 6 lin 组完备但无消费者）。
 
 ### 发射门禁（预发射 hold，Godot「发射」按钮/空格）
 

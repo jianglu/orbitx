@@ -14,7 +14,7 @@ mod aero_geom;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::aero::{
     compute_aero_forces, compute_rocket_aero, slew_deploy, update_leeward_sheltered,
@@ -43,6 +43,17 @@ use crate::thruster::G0;
 use self::aero_geom::{compute_cluster_aero_geom, ClusterAeroGeom};
 
 pub use crate::diagnostics::FlightDiagnostics;
+
+/// 限频告警登记表（每 vessel 一次）：RCS 电平非零但独立气源 0 的死态告警。
+/// 进程级一次性——同 id 跨装配（测试夹具）也只告一次，运行时无害。
+static RCS_NO_GAS_WARNED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+/// 限频告警工具：首次返回 true 并登记，后续同 key 返回 false。
+fn warn_once(key: u64, set: &'static OnceLock<Mutex<HashSet<u64>>>) -> bool {
+    let m = set.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(key)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StepThrustTelem {
@@ -731,17 +742,23 @@ impl Assembly {
             (0.0, 0.0, 1.0)
         };
 
-        // 步初燃料折扣（整级罐池、多引擎统一 s）并冻结推力；同步填推力遥测 scratch。
+        // 步初推力折扣并冻结推力；同步填推力遥测 scratch。**双源口径**
+        // （2026-12-07 v1.5 独立气源）：主推吃罐池 `s_fuel`（fuel_thrust_scale
+        // 已收窄为主推 mdot），RCS 吃独立气源 `s_gas`（rcs_gas_thrust_scale）
+        // ——RCS 不再抢主推燃料、不吃罐池 η，气尽独立归零。
         let mut thrust_by_comp: Vec<(usize, Vec3, Vec3)> = Vec::new();
-        let mut consume_by_vessel: Vec<(usize, f64)> = Vec::new();
+        let mut consume_by_vessel: Vec<(usize, f64, f64)> = Vec::new();
+        let mut rcs_scales: Vec<(usize, f64)> = Vec::new();
         let mut thrust_telem: HashMap<usize, StepThrustTelem> = HashMap::new();
         for (ci, c) in components.iter().enumerate() {
             let vi = c.vessel_index;
             let s_fuel = self.vessels[vi].fuel_thrust_scale(p_amb, dt);
+            let s_gas = self.vessels[vi].rcs_gas_thrust_scale(p_amb, dt);
             let com = self.vessels[vi].com_body();
             let mut f = Vec3::ZERO;
             let mut m = Vec3::ZERO;
             let mut mdot = 0.0;
+            let mut rcs_mdot = 0.0;
             let mut thrust_scale_w = 0.0;
             let mut thrust_scale_sum = 0.0;
             let mut isp_w = 0.0;
@@ -749,15 +766,37 @@ impl Assembly {
             {
                 let v = &self.vessels[vi];
                 let eta = v.eta_pool();
-                for t in &v.thrusters {
-                    if t.level > 0.0 && s_fuel > 0.0 {
-                        let thrust = t.current_thrust(p_amb) * s_fuel;
+                let n_main = v.n_main_thrusters.min(v.thrusters.len());
+                // 诊断（2026-12-07 真机「喷而不动」教训）：RCS 电平非零但气量 0
+                // = 物理推力恒零，而 puff/切片回显是**指令侧**照常播放——死态在
+                // 命令面不可见。限频告警（每 vessel 一次）落 runtime 日志。
+                let rcs_demanded = v.thrusters[n_main..].iter().any(|t| t.level > 0.0);
+                if rcs_demanded && s_gas <= 0.0 && warn_once(v.id, &RCS_NO_GAS_WARNED) {
+                    tracing::warn!(
+                        "[rcs-diag] vessel '{}' (id {}): RCS 电平非零但独立气源为 0（未装载 rcs_gas_kg 或气尽）→ 物理推力恒零、喷口只放空炮；请给该级装载 rcs_gas_kg",
+                        v.name,
+                        v.id
+                    );
+                }
+                rcs_scales.push((vi, s_gas));
+                for (ti, t) in v.thrusters.iter().enumerate() {
+                    let is_rcs = ti >= n_main;
+                    let s = if is_rcs { s_gas } else { s_fuel };
+                    if t.level > 0.0 && s > 0.0 {
+                        let thrust = t.current_thrust(p_amb) * s;
                         let dir = t.current_dir();
                         let fb = dir * thrust;
                         f += fb;
                         m += cross(t.pos - com, fb);
                         let isp_e = t.effective_isp(p_amb);
-                        mdot += orbitx_dynamics::propulsion::mass_flow_rate_eff(thrust, isp_e, eta);
+                        if is_rcs {
+                            rcs_mdot +=
+                                orbitx_dynamics::propulsion::mass_flow_rate(thrust, isp_e);
+                        } else {
+                            mdot += orbitx_dynamics::propulsion::mass_flow_rate_eff(
+                                thrust, isp_e, eta,
+                            );
+                        }
                         let w = thrust.max(0.0);
                         if w > 0.0 {
                             thrust_scale_w += w;
@@ -783,9 +822,14 @@ impl Assembly {
             if f.length() > 0.0 || m.length() > 0.0 {
                 thrust_by_comp.push((ci, f, m));
             }
-            if mdot > 0.0 {
-                consume_by_vessel.push((vi, mdot * dt));
+            if mdot > 0.0 || rcs_mdot > 0.0 {
+                consume_by_vessel.push((vi, mdot * dt, rcs_mdot * dt));
             }
+        }
+        // 冻结本步 RCS 门控系数（切片有效电平口径 = 指令电平 × 此值；
+        // 气柱视觉与真实出力对齐——2026-12-07 真机「喷而不动」教训）。
+        for (vi, s) in &rcs_scales {
+            self.vessels[*vi].rcs_gas_scale_frozen = *s;
         }
 
         let aero_vi = aero_vessel_index.min(self.vessels.len().saturating_sub(1));
@@ -1014,8 +1058,9 @@ impl Assembly {
             );
         }
 
-        for (vi, amount) in consume_by_vessel {
-            self.vessels[vi].consume_fuel_pool(amount);
+        for (vi, fuel_amount, gas_amount) in consume_by_vessel {
+            self.vessels[vi].consume_fuel_pool(fuel_amount);
+            self.vessels[vi].consume_rcs_gas(gas_amount);
             self.vessels[vi].refresh_pmi();
         }
     }

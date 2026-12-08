@@ -249,6 +249,13 @@ pub struct StageConfig {
     /// 旧档含已退役键 `rcs_max_thrust_n` 时按 serde 未知键忽略（无 RCS）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rcs_thrusters: Option<Vec<RcsThrusterConfig>>,
+    /// RCS 独立高压气源装载 [kg]（2026-12-07 v1.5「每级一罐」用户裁定；冷气
+    /// Isp ≈220 s 单组元肼，`add_declared_rcs` 硬编码口径）。**与主燃料罐池完全解耦**：
+    /// 不共池、不吃 `fuel_thrust_scale`/罐池 η，质量按与干重同位计入
+    /// mass/com/PMI，气尽 → 声明 RCS 喷口零推。缺省省略 = None = 无气
+    /// （旧档兼容零回归）。导出端 = 本级全部 RCS 零件 `gas_kg` 求和。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcs_gas_kg: Option<f64>,
     /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
     /// 消费方：① orbitx 结构遮蔽判定（§4.3 `fairing_shielded`）；
     /// ② 功能口投影；③ `jettison_all` 目标解析；④ check 工具。

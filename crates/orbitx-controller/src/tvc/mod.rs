@@ -239,5 +239,28 @@ fn apply_tvc_stack_err(
     }
 }
 
+/// 堆叠 TVC **可用性判定**（RCS 仲裁口径，2026-12-07）：lit 集（active ∪ 侧挂叶）
+/// 内存在 `max_gimbal>0` 且当前推力 >0 的主推进器即 true。与
+/// [`apply_tvc_stack_err`] 的 authority 收集同范围同口径（lit 集为 Assembly 级，
+/// 与 body 无关）——authority ≤1e-6 时执行链本就 no-op，此处布尔化供
+/// TargetController 决定「TVC 主 / RCS 兜底」分工（TVC 可用 → pitch/yaw 归
+/// TVC，RCS 仅滚转；不可用 → RCS 三轴兜底）。
+pub fn stack_has_authority(asm: &Assembly) -> bool {
+    use orbitx_vessel::ThrustReadout;
+
+    for vi_t in asm.lit_thrusting_indices() {
+        let Some(v) = asm.vessels.get(vi_t) else {
+            continue;
+        };
+        let n_main = v.n_main_thrusters.min(v.thrusters.len());
+        for t in &v.thrusters[..n_main] {
+            if t.max_gimbal > 0.0 && t.current_thrust(0.0) > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;

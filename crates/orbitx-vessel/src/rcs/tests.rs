@@ -61,14 +61,17 @@ fn rcs_rotation_groups_torque_directions() {
     v.thruster_groups.clear();
     add_declared_rcs(&mut v, &nozzles);
     // (role 组, 主导轴, 期望符号)：声明布局力矩语义
-    // PitchUp(z=+s,+Y)→−X / PitchDown(z=−s,+Y)→+X
-    // YawLeft(z=+s,−X)→−Y / YawRight(z=−s,−X)→+Y
-    // BankLeft(x=+s,+Y)→+Z / BankRight(x=−s,+Y)→−Z
+    // **2026-12-07 装载边界 z 翻转后**（add_declared_rcs S·v·S，τ′=−S·τ 恒等）：
+    // 声明坐标按设计根系（Godot 右手系）解读，z 位依赖的俯仰/偏航组符号相对
+    // 旧 raw 约定翻转；x 位滚转组不受 z 翻转影响、符号不变。
+    // PitchUp(z=+s,+Y)→装载后 z=−s → +X / PitchDown(z=−s,+Y)→−X
+    // YawLeft(z=+s,−X)→+Y / YawRight(z=−s,−X)→−Y
+    // BankLeft(x=+s,+Y)→+Z（不变）/ BankRight(x=−s,+Y)→−Z（不变）
     let cases = [
-        (ThrusterGroupType::AttPitchUp, 0, -1.0),
-        (ThrusterGroupType::AttPitchDown, 0, 1.0),
-        (ThrusterGroupType::AttYawLeft, 1, -1.0),
-        (ThrusterGroupType::AttYawRight, 1, 1.0),
+        (ThrusterGroupType::AttPitchUp, 0, 1.0),
+        (ThrusterGroupType::AttPitchDown, 0, -1.0),
+        (ThrusterGroupType::AttYawLeft, 1, 1.0),
+        (ThrusterGroupType::AttYawRight, 1, -1.0),
         (ThrusterGroupType::AttBankLeft, 2, 1.0),
         (ThrusterGroupType::AttBankRight, 2, -1.0),
     ];

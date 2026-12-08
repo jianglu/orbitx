@@ -2109,13 +2109,16 @@ role = "lin_x+"
     assert_eq!(v.n_main_thrusters, 0, "声明台追加在主推之后（同件时主推在前）");
     use orbitx_math::Vec3;
     // 逐条一致性：pos/dir/thrust_n/Isp 与声明一一对应（按追加序）。
+    // 逐条一致性：pos/dir/thrust_n/Isp 与声明一一对应（按追加序）。
+    // **2026-12-07 装载边界 z 翻转**（add_declared_rcs S·v·S）：构造 pos/dir 的
+    // z 分量 = 声明值取反；Isp 220 单组元肼（2026-12-07 v1.5 神舟锚精化）。
     for (t, nz) in v.thrusters.iter().zip(nozzles.iter()) {
-        let p = Vec3::new(nz.pos[0], nz.pos[1], nz.pos[2]);
-        let d = Vec3::new(nz.dir[0], nz.dir[1], nz.dir[2]);
-        assert!((t.pos - p).length() < 1e-12, "pos 应与声明逐条一致");
-        assert!((t.base_dir - d).length() < 1e-12, "dir 应与声明逐条一致");
+        let p = Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]);
+        let d = Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]);
+        assert!((t.pos - p).length() < 1e-12, "pos 应与声明一致（z 翻转后）");
+        assert!((t.base_dir - d).length() < 1e-12, "dir 应与声明一致（z 翻转后）");
         assert!((t.max_thrust - nz.thrust_n).abs() < 1e-12, "thrust_n 逐条一致");
-        assert!((t.isp - 220.0).abs() < 1e-9, "Isp 220 固定（§4.8）");
+        assert!((t.isp - 220.0).abs() < 1e-9, "Isp 220 单组元肼（v1.5 神舟锚精化）");
     }
     // role ↔ 组归属：pitch_up 组 = 两个成员（多喷口合法），Σ 推力 200。
     let up = v
@@ -2289,10 +2292,11 @@ role = "rot_x+"
     );
     // 声明一致性：追加段逐条 = rcs_thrusters[] 声明；role ↔ 组归属。
     use orbitx_math::Vec3;
+    // 2026-12-07 装载边界 z 翻转：构造 pos/dir z 分量 = 声明取反。
     for (k, nz) in nozzles.iter().enumerate() {
         let t = &v.thrusters[1 + k];
-        let p = Vec3::new(nz.pos[0], nz.pos[1], nz.pos[2]);
-        let d = Vec3::new(nz.dir[0], nz.dir[1], nz.dir[2]);
+        let p = Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]);
+        let d = Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]);
         assert!((t.pos - p).length() < 1e-12 && (t.base_dir - d).length() < 1e-12);
         assert!((t.max_thrust - nz.thrust_n).abs() < 1e-12);
         let gt = orbitx_vessel::rcs_role_to_group(nz.role);
@@ -2306,8 +2310,14 @@ role = "rot_x+"
             "喷口 {k} 应归属其 role 组"
         );
     }
-    // 罐池共享：RCS 组点火 → 级内罐池消耗（主推与 RCS 同池）。
+    // **独立气源（2026-12-07 v1.5「每级一罐」取代 R-8.3 罐池共享）**：RCS 组
+    // 点火 → 只扣 rcs_gas，主燃料罐池分文不动；无气装载（缺省 0）时 RCS 零推
+    // （门控 rcs_gas_thrust_scale）。主推燃料消耗仍走罐池（既有口径不变）。
     let f0 = v.fuel_mass();
+    assert!(
+        (v.rcs_gas_mass - 0.0).abs() < 1e-12 && v.rcs_gas_max == 0.0,
+        "旧档无 rcs_gas_kg → 无气装载（缺省 0 兼容）"
+    );
     orbitx_vessel::set_group_level(
         &mut asm.vessels[0],
         orbitx_vessel::ThrusterGroupType::AttPitchUp,
@@ -2316,9 +2326,44 @@ role = "rot_x+"
     for _ in 0..5 {
         asm.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
     }
+    assert_eq!(
+        asm.vessels[0].fuel_mass(),
+        f0,
+        "RCS 点火不得消耗主燃料罐池（独立气源契约）"
+    );
+
+    // 有气装载：点火 → 气量下降（质量同入 mass/com 链）。
+    let mut spec = stage_spec_from_config(&cfg.stages[0]);
+    spec.rcs_gas_kg = 10.0;
+    let mut asm2 = orbitx_vessel::Assembly::new(
+        std::slice::from_ref(&spec),
+        orbitx_math::StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm2, &cfg.stages);
+    let v2 = &mut asm2.vessels[0];
+    assert!((v2.rcs_gas_mass - 10.0).abs() < 1e-12, "装载 = rcs_gas_kg");
+    let m0 = v2.mass();
+    let f_before = v2.fuel_mass();
+    orbitx_vessel::set_group_level(
+        v2,
+        orbitx_vessel::ThrusterGroupType::AttPitchUp,
+        1.0,
+    );
+    for _ in 0..5 {
+        asm2.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
     assert!(
-        asm.vessels[0].fuel_mass() < f0 - 1e-6,
-        "RCS 点火应消耗级内罐池（燃料共用，R-8.3 构造成立）"
+        asm2.vessels[0].rcs_gas_mass < 10.0 - 1e-9,
+        "RCS 点火扣独立气源"
+    );
+    assert_eq!(
+        asm2.vessels[0].fuel_mass(),
+        f_before,
+        "主燃料罐池不动（RCS 只扣气源）"
+    );
+    assert!(
+        asm2.vessels[0].mass() < m0 - 1e-9,
+        "气质量计入 mass 链（耗气即减重）"
     );
 }
 
@@ -2522,6 +2567,11 @@ pos = [0.0, 3.0, 1.9]
 dir = [0.0, 1.0, 0.0]
 thrust_n = 120.0
 role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [0.0, -3.0, -1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y-"
 [[stages.docks]]
 pos = [0.0, -3.0, 0.0]
 dir = [0.0, -1.0, 0.0]
@@ -2560,7 +2610,11 @@ remote_port = 0
         if let TickOutcome::Stepped { slice, .. } = outcome {
             for st in &slice.stages {
                 let lvl = st.rcs_rot_y;
-                if lvl.abs() > last_seen {
+                // 追踪口径 = 带符号最大幅值（|lvl| 比较）；旧写法 `lvl.abs() >
+                // last_seen` 混用绝对值与带符号值——回显为负时，其他级的 0 电平
+                // 会把 last_seen 从负值重置回 0（潜伏 bug，2026-12-07 装载翻转
+                // 后回显变负暴露）。
+                if lvl.abs() > last_seen.abs() {
                     last_seen = lvl;
                 }
             }

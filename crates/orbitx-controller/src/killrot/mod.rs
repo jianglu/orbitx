@@ -193,8 +193,33 @@ fn pos_group_capacity(v: &Vessel, group: ThrusterGroupType) -> f64 {
 /// （Pitch→X、Yaw→Y、Bank→Z——通道名=力矩轴口径，与 target RCS 段
 /// 同一口径）取符号；组缺失/零投影回退 0。
 pub(crate) fn axis_pos_level_torque_sign(v: &Vessel, axis: RotAxis) -> f64 {
+    // 诊断（2026-12-07 真机「喷而不动」教训）：回退 0 = 该通道**恒不出力**，
+    // 在命令面（切片电平）完全不可见。限频告警（每 vessel×轴×原因 一次）。
+    const MISSING: u64 = 0;
+    const ZERO_PROJ: u64 = 1;
+    let axis_idx = match axis {
+        RotAxis::Pitch => 0u64,
+        RotAxis::Yaw => 1,
+        RotAxis::Bank => 2,
+    };
+    let key = (v.id << 8) | (axis_idx << 4);
+    let warned = |cause: u64| -> bool {
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        let m = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(key | cause)
+    };
     let (pos, _) = rot_groups(axis);
     let Some(g) = v.thruster_groups.iter().find(|g| g.group_type == pos) else {
+        if warned(MISSING) {
+            tracing::warn!(
+                "[rcs-diag] vessel '{}' (id {}): {:?} 通道的正组缺失 → 符号自校准回退 0 = 该通道恒不出力（该级无此 role 的 RCS 喷口）",
+                v.name,
+                v.id,
+                axis
+            );
+        }
         return 0.0;
     };
     // 通道力矩轴：通道名 = 力矩轴（target RCS 段同口径）。
@@ -214,6 +239,14 @@ pub(crate) fn axis_pos_level_torque_sign(v: &Vessel, axis: RotAxis) -> f64 {
     }
     let proj = dot(net, axis_vec);
     if proj.abs() < 1e-9 {
+        if warned(ZERO_PROJ) {
+            tracing::warn!(
+                "[rcs-diag] vessel '{}' (id {}): {:?} 通道正组净力矩投影 ≈0 → 符号自校准回退 0 = 该通道恒不出力（常见原因：role 声明与喷口物理布局不匹配 / 装载坐标约定错位，见 RCS_FRAME_AUDIT）",
+                v.name,
+                v.id,
+                axis
+            );
+        }
         return 0.0;
     }
     proj.signum()

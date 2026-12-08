@@ -153,6 +153,11 @@ impl<'a> BaseController<'a> {
     pub fn apply_tvc_stack_dir(&mut self, desired: Vec3, dt: f64) {
         tvc_mod::apply_tvc_stack_dir(self.asm, self.caps, desired, dt);
     }
+    /// 堆叠 TVC 可用性（RCS 仲裁口径：lit 集内存在带矢量且推力>0 的引擎，
+    /// `tvc::stack_has_authority` 薄委托）。
+    pub fn tvc_stack_available(&self) -> bool {
+        tvc_mod::stack_has_authority(self.asm)
+    }
     /// 机头方向误差（体 x/z 槽，供 RCS 参与段复用方向口径）。
     pub fn nose_dir_error(&self, desired: Vec3) -> (f64, f64) {
         att::nose_dir_error(&self.asm.vessels[self.vi()].state, desired)
