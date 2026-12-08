@@ -354,7 +354,8 @@ fn diagnostics_snapshot(d: &FlightDiagnostics) -> DiagnosticsSnapshot {
     }
 }
 
-/// 控制摘要（mode 用闭集词，不用展示标签）。
+/// 控制摘要（mode 用闭集词，不用展示标签）。RCS 回显走 `rcs_enabled_cmd`
+/// 轻量读（WorkFlow 臂控标志 / Manual 指令态；无装配上下文）。
 fn control_info(session: &LoadedSession, control: &crate::session::ActiveControl) -> ControlInfo {
     let (mode, workflow_kind) = match &session.control {
         SessionControl::Control(ControlKindArg::Base) => ("base", None),
@@ -362,7 +363,7 @@ fn control_info(session: &LoadedSession, control: &crate::session::ActiveControl
         SessionControl::WorkFlow { desc, .. } => ("workflow", Some(workflow_kind_str(desc.kind))),
         SessionControl::Graph { ir, .. } => ("workflow", Some(workflow_kind_str(ir.kind))),
     };
-    let (rcs_enabled, _) = control.rcs_state();
+    let rcs_enabled = control.rcs_enabled_cmd();
     ControlInfo {
         mode: mode.into(),
         workflow_kind: workflow_kind.map(str::to_owned),
@@ -389,6 +390,8 @@ pub(crate) fn flight_input(cmd: &InputCmd) -> FlightInput {
             roll: *roll,
         },
         InputCmd::Separate => FlightInput::Separate,
+        InputCmd::Jettison => FlightInput::Jettison,
+        InputCmd::ReleasePayload => FlightInput::ReleasePayload,
         InputCmd::SetGravityTurn { enabled } => FlightInput::SetGravityTurn { enabled: *enabled },
         InputCmd::WorkflowIgnite => FlightInput::WorkflowIgnite,
         InputCmd::SetRcsEnabled { enabled } => FlightInput::SetRcsEnabled { enabled: *enabled },

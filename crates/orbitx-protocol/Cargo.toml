@@ -16,3 +16,4 @@ prost-build = "0.13"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+serde_json.workspace = true

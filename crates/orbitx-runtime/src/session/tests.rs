@@ -588,6 +588,189 @@ fn core_with_three_boosters() -> (Vec<StageSpec>, Vec<(usize, usize, usize, usiz
 }
 
 #[test]
+/// v8 分体目标域正交：Separate（空格）不得拆罩瓣——罩瓣分离专属 Jettison
+/// 通道（用户裁决 2026-12-07：手动控制空格不应能控制整流罩释放）。
+#[test]
+fn separate_does_not_detach_fairing_shells() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort, StageSpec};
+
+    // S1(芯) ← S2(舱段体) ← P1(载荷体) + F1/F2 径向挂 S2（v8 bay_and_payload 同构）。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some((0..4)
+        .map(|_| {
+            DockPort::with_rot(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+        })
+        .collect());
+    let stages = vec![mk("S1", false, false), s2, mk("P1", true, false), mk("F1", false, true), mk("F2", false, true)];
+    let links = vec![(0, 1, 1, 0), (1, 1, 2, 0), (1, 2, 3, 0), (1, 3, 4, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+    let fairing_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell)
+        .filter(|v| v.detached)
+        .count();
+    assert_eq!(
+        fairing_detached, 0,
+        "Separate 不得拆罩瓣（目标域正交）"
+    );
+}
+
+#[test]
+fn separate_coaxial_fallback_skips_fairing_docks_user_topology() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    // 用户实测拓扑（2026-12-06 sc_cache）：S1 底级同时挂罩瓣径向口与轴向
+    // 延续口，且**罩瓣口排在前面**（dock_links：S1:0↔F1、S1:1↔F2、
+    // S1:2↔P1）——无分离器（v8 勘误），舱段体跟对 S1。空格（无侧挂叶
+    // 退化同轴底级）必须走非罩瓣延续口（S1↔P1），不得顺序命中罩瓣口。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let dock = || DockPort::with_rot(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    // 罩瓣口在前的 dock 序（S1: port0↔F1、port1↔F2、port2↔P1）
+    let mut s1 = mk("S1", false, false);
+    s1.docks = Some((0..3).map(|_| dock()).collect());
+    let mut p1 = mk("P1", true, false);
+    p1.docks = Some(vec![dock()]);
+    let mut f1 = mk("F1", false, true);
+    f1.docks = Some(vec![dock()]);
+    let mut f2 = mk("F2", false, true);
+    f2.docks = Some(vec![dock()]);
+    let stages = vec![s1, p1, f1, f2];
+    let links = vec![(0, 0, 2, 0), (0, 1, 3, 0), (0, 2, 1, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+
+    // v8 分体语义（用户裁定 2026-12-06「单级+载荷舱空格必须零动作」）：
+    // 载荷体/罩瓣是模块内部结构，不构成级间分离点——S1↔P1 分界不可被
+    // 手动 Separate 触及（载荷释放走 release_payload 专属通道）。全船
+    // 零 detached、主控不变、链路原样。
+    let any_detached = asm.vessels.iter().filter(|v| v.detached).count();
+    assert_eq!(any_detached, 0, "单级+载荷舱空格必须零动作（全船零分离）");
+    assert_eq!(asm.active, 0, "主控不得迁移");
+    for (vi, vname) in [(0usize, "S1"), (1, "P1"), (2, "F1"), (3, "F2")] {
+        assert!(
+            asm.vessels[vi].docks[0].connected_to.is_some(),
+            "{} 的 dock 链不得被切断",
+            vname
+        );
+    }
+}
+
+#[test]
+fn separate_coaxial_still_works_on_real_stage_boundary() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    // 真实级间边界（芯级↔二级 + 顶挂载荷体 + 径向罩瓣）：空格 = 同轴底级
+    // 分离（S1 拆走），载荷/罩瓣不动——回归守卫（勿把正常多级火箭的
+    // 级间分离也禁掉）。
+    let mk = |name: &'static str, is_pu: bool, is_fs: bool| {
+        let mut sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp.is_payload_unit = is_pu;
+        sp.is_fairing_shell = is_fs;
+        sp
+    };
+    let dock = || {
+        DockPort::with_rot(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+    };
+    let mut s1 = mk("S1", false, false);
+    s1.docks = Some(vec![dock()]);
+    let mut s2 = mk("S2", false, false);
+    s2.docks = Some(vec![dock(), dock()]);
+    let mut p1 = mk("P1", true, false);
+    p1.docks = Some(vec![dock()]);
+    let mut f1 = mk("F1", false, true);
+    f1.docks = Some(vec![dock()]);
+    let stages = vec![s1, s2, p1, f1];
+    let links = vec![(0, 0, 1, 0), (1, 1, 2, 0), (1, 0, 3, 0)];
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+
+    assert!(asm.vessels[0].detached, "S1 底级应被同轴分离拆走");
+    assert!(!asm.vessels[1].detached && !asm.vessels[2].detached, "二级与载荷体保留");
+    assert!(!asm.vessels[3].detached, "罩瓣不随手动分离（Jettison 专属）");
+    assert_eq!(asm.active, 1, "主控切到二级");
+}
+
 fn separate_drops_all_strap_on_leaves_in_one_command() {
     use crate::session::ActiveControl;
     use orbitx_controller::capability::ControlCapability;
@@ -1639,4 +1822,807 @@ fn set_attitude_nose_dispatch_and_slice_passthrough() {
         }
     }
     assert!(saw_empty, "切换后应有切片下发");
+}
+
+// ── v8 载荷舱分体端到端（真实 toml 键面 → config → spec → vessel → 命令域）──
+// 用户裁决 2026-12-07：手动空格（Separate）不得控制整流罩释放——罩瓣分离专属
+// Jettison 通道；载荷体释放专属 ReleasePayload 通道（罩门禁+焦点迁移）。
+
+#[test]
+fn v8_cache_rocket_three_command_domain_e2e() {
+    use crate::session::ActiveControl;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_controller::target::{TargetController, TargetMode};
+    use orbitx_vessel::{stage_spec_from_config, Assembly};
+
+    // 键面 = sc_cache 真实导出形态（bay_split checker 同构装配五级）
+    let toml = r#"
+schema = 2
+name = "v8bay"
+class = "v8bay"
+[[stages]]
+name = "S1"
+dry_mass = 6000.0
+length = 10.0
+radius = 1.675
+separation_impulse = 2.0
+[[stages]]
+name = "S2"
+dry_mass = 120.0
+length = 0.7
+radius = 1.6
+separation_impulse = 2.0
+# 底口(0)+顶口(P1)+两径向口(F1/F2)——dock_links 引用越界口会被静默弃链
+[[stages.docks]]
+pos = [0.0, -0.35, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [0.0, 0.35, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [1.5, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages.docks]]
+pos = [-1.5, 0.0, 0.0]
+dir = [-1.0, 0.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2108.5664
+length = 4.2
+radius = 1.17
+separation_impulse = 35.14
+is_payload_unit = true
+[[stages]]
+name = "F1"
+dry_mass = 1005.4
+length = 10.35
+radius = 2.1
+separation_impulse = 5.43
+is_fairing_shell = true
+[[stages]]
+name = "F2"
+dry_mass = 1005.4
+length = 10.35
+radius = 2.1
+separation_impulse = 5.43
+is_fairing_shell = true
+[[dock_links]]
+stage = 0
+port = 1
+remote_stage = 1
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 1
+remote_stage = 2
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 2
+remote_stage = 3
+remote_port = 0
+[[dock_links]]
+stage = 1
+port = 3
+remote_stage = 4
+remote_port = 0
+"#;
+    let cfg = RocketConfig::from_toml_str(toml).expect("v8 键面解析");
+    // 真链路：serde → StageConfig → StageSpec → Vessel（is_payload_unit 随链落位）
+    let specs: Vec<_> = cfg.stages.iter().map(stage_spec_from_config).collect();
+    let mut asm = Assembly::with_dock_links(&specs, StateVectors::default(), &{
+        let links: Vec<(usize, usize, usize, usize)> = cfg
+            .dock_links
+            .as_ref()
+            .expect("dock_links")
+            .iter()
+            .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+            .collect();
+        links
+    });
+    assert!(asm.vessels[2].is_payload_unit, "P1 身份随真链路落位");
+    assert!(asm.vessels[3].is_fairing_shell && asm.vessels[4].is_fairing_shell);
+
+    let mut control = ActiveControl::Manual {
+        controller: TargetController::new(TargetMode::VerticalHold { throttle: 0.0 }),
+        caps: ControlCapability::for_primary(&asm),
+    };
+
+    // ① Separate（空格）：罩瓣零 detached（目标域正交，用户裁决）
+    control.apply_input(&mut asm, crate::input::InputCmd::Separate);
+    let fs_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && v.detached)
+        .count();
+    assert_eq!(fs_detached, 0, "空格不得拆罩瓣");
+
+    // ② Jettison：罩瓣全抛
+    control.apply_input(&mut asm, crate::input::InputCmd::Jettison);
+    let fs_detached = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && v.detached)
+        .count();
+    assert_eq!(fs_detached, 2, "Jettison 全抛两瓣");
+    let _ = asm.take_pending_separations();
+
+    // ③ ReleasePayload：门禁放行 → 焦点切载荷体 + undock
+    control.apply_input(&mut asm, crate::input::InputCmd::ReleasePayload);
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("P1 存在");
+    assert!(!asm.vessels[p_idx].detached, "载荷体保活");
+    assert_eq!(asm.active, p_idx, "焦点自动切载荷");
+
+    // ④ 幂等：再发 Ok 空操作（载荷体已无连接口）
+    control.apply_input(&mut asm, crate::input::InputCmd::ReleasePayload);
+    assert_eq!(asm.active, p_idx, "焦点保持载荷");
+}
+
+// ── payload_satbus（INS-OR）：StageConfig 两键 / RCS 注入 / 同件投影 ──
+
+use orbitx_config::RocketConfig;
+use orbitx_vessel::stage_spec_from_config;
+
+/// WB-14a（旧档兼容，v1.4 口径）：旧 sim.toml 无 `rcs_thrusters` → serde
+/// 缺省 None = 无 RCS；含**已退役键** `rcs_max_thrust_n` 的档按未知键忽略
+/// （无 RCS，不报错）；新档 `rcs_thrusters[]` 四字段 + role 12 枚举（含
+/// `lin_x+`/`lin_z-` 带 ± 后缀字面量）可解析（03 §2.7 兼容矩阵 + §2.1 表）。
+#[test]
+fn wb14_stage_config_keys_default_and_parse() {
+    let old = RocketConfig::from_toml_str(
+        r#"
+name = "old"
+class = "old"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+"#,
+    )
+    .unwrap();
+    let s = &old.stages[0];
+    assert!(s.rcs_thrusters.is_none(), "旧档缺省 None = 无 RCS");
+    assert!(!s.is_fairing_shell, "旧档缺省 false = 普通级");
+
+    // 已退役键 rcs_max_thrust_n：serde 未知键忽略（容忍旧工具链写出）。
+    let retired = RocketConfig::from_toml_str(
+        r#"
+name = "retired"
+class = "retired"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+rcs_max_thrust_n = 900.0
+"#,
+    )
+    .unwrap();
+    assert!(
+        retired.stages[0].rcs_thrusters.is_none(),
+        "退役键按未知键忽略（公式注入退役后无 RCS 语义）"
+    );
+
+    let new = RocketConfig::from_toml_str(
+        r#"
+name = "new"
+class = "new"
+[[stages]]
+name = "F1"
+dry_mass = 500.0
+length = 10.0
+radius = 1.9
+separation_impulse = 2.0
+is_fairing_shell = true
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [2.0, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+thrust_n = 60.0
+role = "lin_x+"
+[[stages.rcs_thrusters]]
+pos = [0.0, 0.0, -1.9]
+dir = [0.0, 0.0, -1.0]
+thrust_n = 40.0
+role = "lin_z-"
+"#,
+    )
+    .unwrap();
+    assert_eq!(new.stages[0].is_fairing_shell, true);
+    assert!(!new.stages[1].is_fairing_shell);
+    let nozzles = new.stages[1].rcs_thrusters.as_ref().unwrap();
+    assert_eq!(nozzles.len(), 3);
+    assert_eq!(nozzles[0].role, orbitx_config::RcsRole::PitchUp);
+    assert_eq!(nozzles[1].role, orbitx_config::RcsRole::LinXPlus);
+    assert_eq!(nozzles[2].role, orbitx_config::RcsRole::LinZMinus);
+    assert_eq!(nozzles[2].thrust_n, 40.0);
+}
+
+/// WB-14b（声明一致性口径，v1.4）：`rcs_thrusters[]` 声明 → 构造逐条一致
+/// （pos/dir/thrust_n/Isp 220）+ role ↔ 组归属（同组多喷口 = 组内多成员，
+/// `max_thrust_sum` = 声明推力 Σ）；声明构造追加在主推之后（n_main 不变）。
+#[test]
+fn wb14_declared_rcs_construction_matches_declarations() {
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "mod"
+class = "mod"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [0.0, -3.0, -1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y-"
+[[stages.rcs_thrusters]]
+pos = [0.5, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 80.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [2.0, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+thrust_n = 60.0
+role = "lin_x+"
+"#,
+    )
+    .unwrap();
+    let mut asm = orbitx_vessel::Assembly::new(
+        &cfg.stages.iter().map(stage_spec_from_config).collect::<Vec<_>>(),
+        StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm, &cfg.stages);
+    let v = &asm.vessels[0];
+    let nozzles = cfg.stages[0].rcs_thrusters.as_ref().unwrap();
+    assert_eq!(v.thrusters.len(), nozzles.len(), "构造台数 = 声明条数");
+    assert_eq!(v.thruster_groups.len(), 3, "role 去重后 3 组（pitch_up 多成员并 1 组）");
+    assert_eq!(v.n_main_thrusters, 0, "声明台追加在主推之后（同件时主推在前）");
+    use orbitx_math::Vec3;
+    // 逐条一致性：pos/dir/thrust_n/Isp 与声明一一对应（按追加序）。
+    // 逐条一致性：pos/dir/thrust_n/Isp 与声明一一对应（按追加序）。
+    // **2026-12-07 装载边界 z 翻转**（add_declared_rcs S·v·S）：构造 pos/dir 的
+    // z 分量 = 声明值取反；Isp 220 单组元肼（2026-12-07 v1.5 神舟锚精化）。
+    for (t, nz) in v.thrusters.iter().zip(nozzles.iter()) {
+        let p = Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]);
+        let d = Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]);
+        assert!((t.pos - p).length() < 1e-12, "pos 应与声明一致（z 翻转后）");
+        assert!((t.base_dir - d).length() < 1e-12, "dir 应与声明一致（z 翻转后）");
+        assert!((t.max_thrust - nz.thrust_n).abs() < 1e-12, "thrust_n 逐条一致");
+        assert!((t.isp - 220.0).abs() < 1e-9, "Isp 220 单组元肼（v1.5 神舟锚精化）");
+    }
+    // role ↔ 组归属：pitch_up 组 = 两个成员（多喷口合法），Σ 推力 200。
+    let up = v
+        .thruster_groups
+        .iter()
+        .find(|g| g.group_type == orbitx_vessel::ThrusterGroupType::AttPitchUp)
+        .unwrap();
+    assert_eq!(up.thruster_indices, vec![0, 2], "同组多喷口 = 组内多成员");
+    assert!((up.max_thrust_sum - 200.0).abs() < 1e-12, "组推力 = 声明 Σ");
+    let right = v
+        .thruster_groups
+        .iter()
+        .find(|g| g.group_type == orbitx_vessel::ThrusterGroupType::AttRight)
+        .unwrap();
+    assert_eq!(right.thruster_indices, vec![3]);
+    assert!((right.max_thrust_sum - 60.0).abs() < 1e-12);
+    // role 映射一一对应（§2.1 表抽样）。
+    assert_eq!(
+        orbitx_vessel::rcs_role_to_group(orbitx_config::RcsRole::LinZMinus),
+        orbitx_vessel::ThrusterGroupType::AttBack
+    );
+    assert_eq!(
+        orbitx_vessel::rcs_role_to_group(orbitx_config::RcsRole::BankLeft),
+        orbitx_vessel::ThrusterGroupType::AttBankLeft
+    );
+}
+
+/// WB-14c（零回归，v1.4 口径）：旧档（无键 / 含退役键）装配零构造——
+/// thrusters/groups 与既有链逐位一致；rcs_enabled 缺省关（WorkFlow 标志
+/// false）时步进不耗燃料。
+#[test]
+fn wb14_no_key_means_no_construction_and_fuel_untouched_when_rcs_off() {
+    // 旧档零构造。
+    let old = RocketConfig::from_toml_str(
+        r#"
+name = "old"
+class = "old"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.tanks]]
+id = 0
+max_mass = 500.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+"#,
+    )
+    .unwrap();
+    let mut asm = orbitx_vessel::Assembly::new(
+        &old.stages.iter().map(stage_spec_from_config).collect::<Vec<_>>(),
+        StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm, &old.stages);
+    assert!(
+        asm.vessels[0].thrusters.is_empty() && asm.vessels[0].thruster_groups.is_empty(),
+        "无键级零构造（caps.rcs_groups 投影零差异的源头）"
+    );
+
+    // rcs_enabled 关：声明构造级步进燃料读数不变（上升段不耗模块燃料）。
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "mod"
+class = "mod"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.tanks]]
+id = 0
+max_mass = 1000.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+"#,
+    )
+    .unwrap();
+    let mut asm = orbitx_vessel::Assembly::new(
+        &cfg.stages.iter().map(stage_spec_from_config).collect::<Vec<_>>(),
+        StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm, &cfg.stages);
+    let f0 = asm.vessels[0].fuel_mass();
+    for _ in 0..10 {
+        asm.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
+    assert!(
+        (asm.vessels[0].fuel_mass() - f0).abs() < 1e-9,
+        "rcs_enabled 关（无任何组指令）时燃料读数不变"
+    );
+}
+
+/// WB-18（R-7.4 同件投影专项，v1.4 声明口径）：复合件快照 → sim.toml
+/// （同件 Mass+Tank+Engine+Rcs 声明）→ orbitx 装配 → thrusters = 1 主推 +
+/// 声明 RCS 全数；RCS pos/dir/thrust_n/role 与 `rcs_thrusters[]` 逐条一致
+/// （体系）+ role ↔ 组归属断言；主推 pos 在 −Y 端；RCS 与主推**同罐池**。
+#[test]
+fn wb18_body_engine_same_part_projection() {
+    let cfg = RocketConfig::from_toml_str(
+        r#"
+name = "satbus"
+class = "satbus"
+[[stages]]
+name = "S2"
+dry_mass = 3000.0
+length = 8.0
+radius = 1.9
+separation_impulse = 2.0
+[stages.geometry]
+bottom_offset_m = 4.0
+top_offset_m = 4.0
+max_radius_m = 1.9
+[[stages.thrusters]]
+pos = [0.0, -4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust = 10000.0
+isp = 290.0
+[[stages.tanks]]
+id = 0
+max_mass = 1000.0
+pos = [0.0, 0.0, 0.0]
+inertia = [1.0, 1.0, 1.0]
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, -1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y-"
+[[stages.rcs_thrusters]]
+pos = [1.9, 3.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_x-"
+[[stages.rcs_thrusters]]
+pos = [-1.9, 3.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_x+"
+"#,
+    )
+    .unwrap();
+    let mut asm = orbitx_vessel::Assembly::new(
+        &cfg.stages.iter().map(stage_spec_from_config).collect::<Vec<_>>(),
+        StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm, &cfg.stages);
+    let v = &asm.vessels[0];
+    let nozzles = cfg.stages[0].rcs_thrusters.as_ref().unwrap();
+    assert_eq!(
+        v.thrusters.len(),
+        1 + nozzles.len(),
+        "1 主推 + 声明 RCS 全数（同件投影无先例固化）"
+    );
+    assert_eq!(v.n_main_thrusters, 1, "主推范围 = 复合件根引擎");
+    assert!(
+        v.thrusters[0].pos.y < 0.0 && (v.thrusters[0].pos.y - (-4.0)).abs() < 1e-12,
+        "主推 pos 在零件 −Y 端（喷口向下），got {:?}",
+        v.thrusters[0].pos
+    );
+    // 声明一致性：追加段逐条 = rcs_thrusters[] 声明；role ↔ 组归属。
+    use orbitx_math::Vec3;
+    // 2026-12-07 装载边界 z 翻转：构造 pos/dir z 分量 = 声明取反。
+    for (k, nz) in nozzles.iter().enumerate() {
+        let t = &v.thrusters[1 + k];
+        let p = Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]);
+        let d = Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]);
+        assert!((t.pos - p).length() < 1e-12 && (t.base_dir - d).length() < 1e-12);
+        assert!((t.max_thrust - nz.thrust_n).abs() < 1e-12);
+        let gt = orbitx_vessel::rcs_role_to_group(nz.role);
+        let grp = v
+            .thruster_groups
+            .iter()
+            .find(|g| g.group_type == gt)
+            .unwrap_or_else(|| panic!("role {nz:?} 应有对应组"));
+        assert!(
+            grp.thruster_indices.contains(&(1 + k)),
+            "喷口 {k} 应归属其 role 组"
+        );
+    }
+    // **独立气源（2026-12-07 v1.5「每级一罐」取代 R-8.3 罐池共享）**：RCS 组
+    // 点火 → 只扣 rcs_gas，主燃料罐池分文不动；无气装载（缺省 0）时 RCS 零推
+    // （门控 rcs_gas_thrust_scale）。主推燃料消耗仍走罐池（既有口径不变）。
+    let f0 = v.fuel_mass();
+    assert!(
+        (v.rcs_gas_mass - 0.0).abs() < 1e-12 && v.rcs_gas_max == 0.0,
+        "旧档无 rcs_gas_kg → 无气装载（缺省 0 兼容）"
+    );
+    orbitx_vessel::set_group_level(
+        &mut asm.vessels[0],
+        orbitx_vessel::ThrusterGroupType::AttPitchUp,
+        1.0,
+    );
+    for _ in 0..5 {
+        asm.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
+    assert_eq!(
+        asm.vessels[0].fuel_mass(),
+        f0,
+        "RCS 点火不得消耗主燃料罐池（独立气源契约）"
+    );
+
+    // 有气装载：点火 → 气量下降（质量同入 mass/com 链）。
+    let mut spec = stage_spec_from_config(&cfg.stages[0]);
+    spec.rcs_gas_kg = 10.0;
+    let mut asm2 = orbitx_vessel::Assembly::new(
+        std::slice::from_ref(&spec),
+        orbitx_math::StateVectors::default(),
+    );
+    crate::session::build_declared_rcs(&mut asm2, &cfg.stages);
+    let v2 = &mut asm2.vessels[0];
+    assert!((v2.rcs_gas_mass - 10.0).abs() < 1e-12, "装载 = rcs_gas_kg");
+    let m0 = v2.mass();
+    let f_before = v2.fuel_mass();
+    orbitx_vessel::set_group_level(
+        v2,
+        orbitx_vessel::ThrusterGroupType::AttPitchUp,
+        1.0,
+    );
+    for _ in 0..5 {
+        asm2.step(0.02, orbitx_vessel::StepEnv::primary0(&[]));
+    }
+    assert!(
+        asm2.vessels[0].rcs_gas_mass < 10.0 - 1e-9,
+        "RCS 点火扣独立气源"
+    );
+    assert_eq!(
+        asm2.vessels[0].fuel_mass(),
+        f_before,
+        "主燃料罐池不动（RCS 只扣气源）"
+    );
+    assert!(
+        asm2.vessels[0].mass() < m0 - 1e-9,
+        "气质量计入 mass 链（耗气即减重）"
+    );
+}
+
+/// WB-16（INS-OR 侧组装）：激活事件 TTL 队列 → build_slice 组装
+/// `stage_activated_events`（窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。
+#[test]
+fn wb16_build_slice_carries_stage_activated_events() {
+    let args = test_runtime_args("falcon9");
+    let session = args.load_session().unwrap();
+    let mut sim = build_sim_bundle(&session, &args.ephemeris_data).expect("bundle");
+    let mut clock = Clock::new(20);
+    for _ in 0..10 {
+        clock.advance_fixed_step();
+    }
+    // 图编排上报 (stage, born_step) → 入队（tick 1.5 步同路径）。
+    sim.activated.enqueue(vec![("S2".into(), 5)]);
+    sim.activated.prune(clock.step_index(), clock.warp());
+    let slice = tick::build_slice(&clock, &mut sim, true, &SeparationQueue::new());
+    assert_eq!(slice.stage_activated_events.len(), 1, "切片携带激活事件");
+    assert_eq!(slice.stage_activated_events[0].stage, "S2");
+    assert_eq!(slice.stage_activated_events[0].born_t_ms, 100, "born_step 5 × 20ms");
+    // serde 缺省兼容（WB-8 OR 侧）：新 slice 剥新字段（模拟旧读方/旧数据）
+    // 反序列化进新结构 → stage_activated_events 缺省空、StageTelem rcs 轴缺省 0。
+    let mut val = serde_json::to_value(orbitx_protocol::mem::Slice::default()).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .remove("stage_activated_events");
+    let stripped: orbitx_protocol::mem::Slice = serde_json::from_value(val).unwrap();
+    assert!(
+        stripped.stage_activated_events.is_empty(),
+        "旧 slice 无新字段 → serde default 命中空"
+    );
+    let old_stage = serde_json::json!({
+        "name": "S1", "fuel_pct": 50.0, "active": true, "detached": false,
+        "crashed": false, "firing": false, "empty_fuel": false,
+        "strap_on": false, "fuel": 100.0, "throttle": 0.5, "vessel_index": 0
+    });
+    let st: orbitx_protocol::mem::StageTelem = serde_json::from_value(old_stage).unwrap();
+    assert_eq!(st.rcs_rot_x, 0.0, "旧 stage 无 rcs 轴字段 → 缺省 0");
+}
+
+/// 临时诊断（RCS 无驱动定位）：声明构造 → caps 投影链验证。
+#[test]
+fn diag_declared_rcs_caps_projection() {
+    use crate::session::build_declared_rcs;
+    use orbitx_controller::capability::ControlCapability;
+    use orbitx_vessel::{Assembly, DockPort};
+    use orbitx_vessel::stage::StageSpec;
+
+    let mk = |name: &'static str| {
+        let sp = StageSpec::with_single_thruster(
+            name,
+            500.0,
+            500.0,
+            600.0,
+            300.0,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            1.0,
+            0.0,
+        );
+        sp
+    };
+    let dock = || {
+        DockPort::with_rot(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+    };
+    // 用 orbitx-config 走真实解析（含 rcs_thrusters + 轴形 role）
+    let toml = r#"
+name = "rcsdiag"
+class = "rcsdiag"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.docks]]
+pos = [0.0, 4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2000.0
+length = 6.0
+radius = 1.9
+separation_impulse = 5.0
+is_payload_unit = true
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [2.0, 0.0, 0.0]
+dir = [1.0, 0.0, 0.0]
+thrust_n = 60.0
+role = "lin_x+"
+[[stages.docks]]
+pos = [0.0, -3.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "S2"
+dry_mass = 500.0
+length = 4.0
+radius = 1.5
+separation_impulse = 2.0
+is_fairing_shell = true
+[[stages.docks]]
+pos = [0.0, -2.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[dock_links]]
+stage = 0
+port = 0
+remote_stage = 1
+remote_port = 0
+"#;
+    let cfg = orbitx_config::RocketConfig::from_toml_str(toml).expect("解析");
+    let stages: Vec<StageSpec> = cfg
+        .stages
+        .iter()
+        .map(orbitx_vessel::stage_spec_from_config)
+        .collect();
+    let links: Vec<(usize, usize, usize, usize)> = cfg
+        .dock_links
+        .as_ref()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+                .collect()
+        })
+        .unwrap_or_default();
+    let links: Vec<(usize, usize, usize, usize)> = cfg
+        .dock_links
+        .as_ref()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| (l.stage, l.port, l.remote_stage, l.remote_port))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut asm = Assembly::with_dock_links(&stages, StateVectors::default(), &links);
+    build_declared_rcs(&mut asm, &cfg.stages);
+    for (i, v) in asm.vessels.iter().enumerate() {
+        println!(
+            "  vessel {} ({}): thrusters={} rcs_groups={}",
+            i,
+            v.name,
+            v.thrusters.len(),
+            v.thruster_groups.len()
+        );
+    }
+    let caps = ControlCapability::for_primary(&asm);
+    println!("  caps.rcs_groups = {}", caps.rcs_groups.len());
+    for g in &caps.rcs_groups {
+        println!("    {} vessel_index={}", g.id, g.vessel_index);
+    }
+    assert!(
+        !caps.rcs_groups.is_empty(),
+        "声明 RCS 构造后 caps 必须投影出 rcs_groups"
+    );
+}
+
+/// 临时诊断（RCS 无驱动定位·端到端）：带 rcs_thrusters 声明的装配 →
+/// Manual(Target) + SetRcsEnabled + 姿态偏目标 → tick 后断言
+/// 切片 stages[].rcs_rot_y 非零（驱动链端到端写出电平）。
+#[test]
+fn diag_rcs_drive_end_to_end() {
+    use crate::runtime::separation_queue::SeparationQueue;
+    use crate::runtime::tick::{self, TickOutcome};
+    use std::io::Write;
+
+    let toml = r#"
+name = "rcsdiag"
+class = "rcsdiag"
+[[stages]]
+name = "S1"
+dry_mass = 1000.0
+length = 8.0
+radius = 1.5
+separation_impulse = 2.0
+[[stages.docks]]
+pos = [0.0, 4.0, 0.0]
+dir = [0.0, 1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[stages]]
+name = "P1"
+dry_mass = 2000.0
+length = 6.0
+radius = 1.9
+separation_impulse = 5.0
+is_payload_unit = true
+[[stages.rcs_thrusters]]
+pos = [0.0, 3.0, 1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y+"
+[[stages.rcs_thrusters]]
+pos = [0.0, -3.0, -1.9]
+dir = [0.0, 1.0, 0.0]
+thrust_n = 120.0
+role = "rot_y-"
+[[stages.docks]]
+pos = [0.0, -3.0, 0.0]
+dir = [0.0, -1.0, 0.0]
+rot = [0.0, 0.0, 1.0]
+[[dock_links]]
+stage = 0
+port = 0
+remote_stage = 1
+remote_port = 0
+"#;
+    let path = std::env::temp_dir().join("rcs_drive_diag_sim.toml");
+    let mut f = std::fs::File::create(&path).unwrap();
+    f.write_all(toml.as_bytes()).unwrap();
+    drop(f);
+
+    let mut queue = SeparationQueue::new();
+    let args = crate::cli::test_runtime_args(&path.to_string_lossy());
+    let session = args.load_session().unwrap();
+    let mut sim = build_sim_bundle(&session, &args.ephemeris_data).expect("bundle");
+
+    sim.control
+        .apply_input(&mut sim.asm, crate::input::InputCmd::SetRcsEnabled { enabled: true });
+    sim.control.apply_input(
+        &mut sim.asm,
+        crate::input::InputCmd::SetAttitudeAxes {
+            pitch: 8.0_f64.to_radians(),
+            yaw: 0.0,
+            roll: 0.0,
+        },
+    );
+
+    let mut clock = crate::runtime::clock::Clock::new(20);
+    let mut last_seen = 0.0_f64;
+    for _ in 0..100 {
+        let outcome = tick::tick(&mut clock, &mut sim, false, &mut queue);
+        if let TickOutcome::Stepped { slice, .. } = outcome {
+            for st in &slice.stages {
+                let lvl = st.rcs_rot_y;
+                // 追踪口径 = 带符号最大幅值（|lvl| 比较）；旧写法 `lvl.abs() >
+                // last_seen` 混用绝对值与带符号值——回显为负时，其他级的 0 电平
+                // 会把 last_seen 从负值重置回 0（潜伏 bug，2026-12-07 装载翻转
+                // 后回显变负暴露）。
+                if lvl.abs() > last_seen.abs() {
+                    last_seen = lvl;
+                }
+            }
+        }
+    }
+    assert!(
+        last_seen.abs() > 0.0,
+        "RCS 开启 + 姿态误差下，切片 rcs 电平应非零（实测 {last_seen}）——驱动链断层"
+    );
+    let _ = path;
 }

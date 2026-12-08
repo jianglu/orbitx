@@ -238,6 +238,100 @@ pub struct StageConfig {
     /// 级蒙皮热涂层（空间热平衡；面积加权有效值）。缺省 = 运行时模块默认值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<SkinThermalConfig>,
+    /// 声明数据驱动 RCS 喷口列表（payload_satbus 契约 v1.4，架构文档 §2.1；
+    /// additive 可选，缺省省略 = None = 该级无 RCS，行为逐位不变）。
+    /// **v1.4 用户裁决：物理 = 外观单一真相源**——`rcs_max_thrust_n` 标量
+    /// 公式注入退役，每喷口显式声明 `{pos, dir, thrust_n, role}`（级体坐标，
+    /// m / 单位向量 / N / role 组语义）。数据源 = RcsComponent v2 `nozzles[]`
+    /// / `rcs_nozzles.json`（schema `simrocket.rcs_nozzles/3`，40 项 8pod×5）。
+    /// orbitx 消费：装配构造后每项 `Thruster::new(pos, dir, thrust_n, Isp 220)`
+    /// + 按 role 映射 `ThrusterGroupType` 分组（同组多喷口合法），§4.8。
+    /// 旧档含已退役键 `rcs_max_thrust_n` 时按 serde 未知键忽略（无 RCS）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcs_thrusters: Option<Vec<RcsThrusterConfig>>,
+    /// RCS 独立高压气源装载 [kg]（2026-12-07 v1.5「每级一罐」用户裁定；冷气
+    /// Isp ≈220 s 单组元肼，`add_declared_rcs` 硬编码口径）。**与主燃料罐池完全解耦**：
+    /// 不共池、不吃 `fuel_thrust_scale`/罐池 η，质量按与干重同位计入
+    /// mass/com/PMI，气尽 → 声明 RCS 喷口零推。缺省省略 = None = 无气
+    /// （旧档兼容零回归）。导出端 = 本级全部 RCS 零件 `gas_kg` 求和。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcs_gas_kg: Option<f64>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 消费方：① orbitx 结构遮蔽判定（§4.3 `fairing_shielded`）；
+    /// ② 功能口投影；③ `jettison_all` 目标解析；④ check 工具。
+    /// 缺省 false = 普通级（旧档兼容零回归）。导出端罩瓣合成级恒 true。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}；payload_satbus v8 键面）。消费方：
+    /// ① `release_payload` 目标解析（is_payload_unit && !detached 全局首个）；
+    /// ② 焦点迁移（释放后 active 切载荷）；③ 工作流能力投影。缺省 false。
+    /// 导出端载荷体合成级恒 true。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_payload_unit: bool,
+}
+
+/// RCS 喷口 role 组语义（payload_satbus 契约 v1.4 冻结 12 枚举，§2.1 表）。
+///
+/// 序列化字面量 = 契约左列（snake_case；平移 ± 方向以 `+`/`-` 后缀表达）。
+/// orbitx 分组 = 按 role 一一映射 `orbitx_vessel::ThrusterGroupType`
+/// （`rcs_role_to_group`，无新枚举）；轴语义（电平 +1 指向）与 §2.2 符号表
+/// 一致（v1.2 力矩翻向由声明 role 语义承载）。
+/// **role 字面量 = 轴形**（2026-12-05 裁定「轴形胜——声明文件唯一真相源，
+/// role=slice 键+符号零映射」；2026-12-07 修复：f14aff6 折入后本枚举仍为
+/// 语义形 `pitch_up`…，声明侧轴形 `rot_x-` 等解析即拒 = 载荷舱无法进飞行
+/// 的根因）。12 变体全部显式轴形 rename。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RcsRole {
+    /// 俯仰上（rot_y +；映射 `AttPitchUp`）。
+    #[serde(rename = "rot_y+")]
+    PitchUp,
+    /// 俯仰下（rot_y −；映射 `AttPitchDown`）。
+    #[serde(rename = "rot_y-")]
+    PitchDown,
+    /// 偏航左（rot_z −；映射 `AttYawLeft`）。
+    #[serde(rename = "rot_z-")]
+    YawLeft,
+    /// 偏航右（rot_z +；映射 `AttYawRight`）。
+    #[serde(rename = "rot_z+")]
+    YawRight,
+    /// 滚转左（rot_x −；映射 `AttBankLeft`）。
+    #[serde(rename = "rot_x-")]
+    BankLeft,
+    /// 滚转右（rot_x +；映射 `AttBankRight`）。
+    #[serde(rename = "rot_x+")]
+    BankRight,
+    /// 平移 +X（映射 `AttRight`）。
+    #[serde(rename = "lin_x+")]
+    LinXPlus,
+    /// 平移 −X（映射 `AttLeft`）。
+    #[serde(rename = "lin_x-")]
+    LinXMinus,
+    /// 平移 +Y（映射 `AttUp`）。
+    #[serde(rename = "lin_y+")]
+    LinYPlus,
+    /// 平移 −Y（映射 `AttDown`）。
+    #[serde(rename = "lin_y-")]
+    LinYMinus,
+    /// 平移 +Z（映射 `AttForward`）。
+    #[serde(rename = "lin_z+")]
+    LinZPlus,
+    /// 平移 −Z（映射 `AttBack`）。
+    #[serde(rename = "lin_z-")]
+    LinZMinus,
+}
+
+/// 单喷口声明（`rcs_thrusters[]` 元素，v1.4）：位置/推力方向为**级体坐标**，
+/// `thrust_n` 单喷口推力 [N]，`role` 组语义（12 枚举）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RcsThrusterConfig {
+    /// 喷口位置 [m]（级体坐标）。
+    pub pos: [f64; 3],
+    /// 推力方向（级体坐标单位向量）。
+    pub dir: [f64; 3],
+    /// 单喷口真空推力 [N]。
+    pub thrust_n: f64,
+    /// role 组语义（12 枚举，§2.1 表）。
+    pub role: RcsRole,
 }
 
 /// 级蒙皮热涂层参数（投影端按级内零件面积加权聚合；空间热平衡用）。

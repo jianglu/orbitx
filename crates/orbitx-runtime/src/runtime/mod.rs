@@ -1,5 +1,7 @@
 //! RuntimeService：固定步步进权威（`std::thread`）。
 
+pub mod activated_queue;
+pub mod solar_queue;
 pub mod clock;
 pub mod separation_queue;
 pub mod tick;
@@ -141,6 +143,7 @@ impl RuntimeService {
             while let Ok(msg) = self.cmd_rx.try_recv() {
                 match msg {
                     RuntimeInbound::Session(SessionCmd::Shutdown) => {
+                        tracing::warn!("[shutdown-audit] SessionCmd::Shutdown received from client");
                         self.shutdown.request();
                     }
                     RuntimeInbound::Session(SessionCmd::Pause) => {

@@ -75,7 +75,10 @@ fn main() {
             let flag = flag.clone();
             tokio::spawn(async move {
                 match tokio::signal::ctrl_c().await {
-                    Ok(()) => flag.request(),
+                    Ok(()) => {
+                        info!("[shutdown-audit] SIGINT received (tokio ctrl_c)");
+                        flag.request();
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "ctrl_c handler failed");
                         flag.request();
@@ -85,6 +88,8 @@ fn main() {
         };
 
         run_with_shutdown(args, shutdown).await;
+        // 取证工装：载明退出原因（2026-11-30 分离帧后 exit 0 无痕排查）。
+        eprintln!("[runtime] exited: run_with_shutdown returned normally");
         shutdown_task.abort();
     });
 

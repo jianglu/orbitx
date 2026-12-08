@@ -40,8 +40,8 @@ pub use ground::{
 pub use orbitx_dynamics::{to_body, to_inertial, PlanetOrientation};
 pub use pad::surface_inertial_velocity;
 pub use rcs::{
-    add_default_rcs, get_group_level, set_attitude_lin, set_attitude_rot, set_group_level, LinAxis,
-    RotAxis, ThrusterGroup, ThrusterGroupType,
+    add_declared_rcs, add_default_rcs, get_group_level, rcs_role_to_group, set_attitude_lin,
+    set_attitude_rot, set_group_level, LinAxis, RotAxis, ThrusterGroup, ThrusterGroupType,
 };
 pub use stage::{
     cylinder_inertia, default_chord_dir, default_rocket_cd_mach, LiftingSurfaceSpec, SkinThermalSpec,

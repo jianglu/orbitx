@@ -18,6 +18,12 @@ message InputCmd {
     WorkflowIgnite workflow_ignite = 5;
     SetRcsEnabled set_rcs_enabled = 6;
     SetAttitudeNose set_attitude_nose = 7;
+    // 抛罩（payload_satbus R-3，oneof 8 占号登记 2026-12-04，永不复用）：
+    // Godot 激活序列补抛 / 手动兜底；无参数 = 装配内全部罩瓣全抛。
+    Jettison jettison = 8;
+    // v8 星箭分离（payload_satbus v8；oneof 9 占号登记 2026-12-06，永不复用）：
+    // 目标按 is_payload_unit 全局解析（M3 单载荷语义），罩门禁执行端把门。
+    ReleasePayload release_payload = 9;
   }
 }
 
@@ -32,6 +38,13 @@ message SetAttitudeAxes {
 }
 
 message Separate {}
+
+// 抛罩命令（payload_satbus R-3）：目标按 is_fairing_shell 全局解析，
+// 无罩瓣空操作（语义冻结于架构文档 §2.5）。
+message Jettison {}
+
+// v8 星箭分离命令：载荷体 undock + 焦点迁移；罩门禁执行端把门。
+message ReleasePayload {}
 
 message SetGravityTurn {
   bool enabled = 1;

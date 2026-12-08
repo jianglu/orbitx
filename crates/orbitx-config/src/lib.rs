@@ -16,8 +16,8 @@ pub use body::{
 };
 pub use rocket::{
     builtin_aliases, builtin_rocket_toml, expand_rocket_spec, load_rocket_source, DockConfig,
-    DockLinkConfig, FinKindConfig, LiftingSurfaceConfig, RocketConfig, SkinThermalConfig,
-    StageConfig, TankConfig, ThrusterConfig,
+    DockLinkConfig, FinKindConfig, LiftingSurfaceConfig, RcsRole, RcsThrusterConfig, RocketConfig,
+    SkinThermalConfig, StageConfig, TankConfig, ThrusterConfig,
 };
 pub use launchpad::{LaunchpadConfig, PadConfig, LAUNCHPAD_SCHEMA};
 pub use planetary_scenario::{resolve_scenario_spec, PlanetaryScenario};

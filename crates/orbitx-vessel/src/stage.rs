@@ -240,6 +240,16 @@ pub struct StageSpec {
     pub structural: Option<StructuralSpec>,
     /// 级蒙皮热涂层；`None` = 运行时模块默认值。
     pub thermal: Option<SkinThermalSpec>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 消费方：结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析。
+    /// 缺省 false = 普通级（旧档兼容零回归）。
+    pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}）。消费方：release_payload 目标解析 /
+    /// 焦点迁移 / 工作流能力投影。缺省 false = 普通级。
+    pub is_payload_unit: bool,
+    /// RCS 独立气源装载 [kg]（单组元肼，Isp ≈220 s；2026-12-07 v1.5「每级一罐」）。
+    /// 缺省 0 = 无气 → 声明 RCS 喷口零推（旧档兼容零回归）。
+    pub rcs_gas_kg: f64,
 }
 
 impl StageSpec {

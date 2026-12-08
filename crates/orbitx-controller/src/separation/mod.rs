@@ -55,5 +55,107 @@ pub fn perform_separate(
     }
 }
 
+/// 抛罩：装配内全部罩瓣级一次全抛（`payload_satbus` R-3，OC↔OR 冻结接口 #3）。
+///
+/// **目标解析（冻结）**：按 `is_fairing_shell && !detached` **全局**标记解析（非按
+/// 挂载级局部解析）——挂任意级段触发皆全抛。逐瓣经其唯一 dock 口
+/// `Assembly::undock`（罩瓣 dock_degree == 1 由投影构造保证，R-4.2），分离速度读
+/// 该瓣 `separation_impulse`；分离物理（质量比 + ω×r 牵连 + 翻滚扰动 +
+/// `pending_separations` 事件）全部复用现成 `undock` 链。
+///
+/// 无罩瓣 → 返回空 Vec（零操作零错误）；重复触发 → 已 detached 不再命中
+/// （天然幂等）；图驱动层另有 `once_spent` 锁存（graph/runtime）。拆走下标
+/// 逐瓣累积返回（空 = 空操作）。
+pub fn jettison_all(asm: &mut Assembly) -> Vec<usize> {
+    // 先收集目标（不可变扫描），再逐瓣 undock（可变）——避免借用冲突。
+    // 口 = 该瓣唯一已连接 dock（度=1 构造保证；防御性跳过多口/零口异常瓣）。
+    let targets: Vec<(u64, usize, f64)> = asm
+        .vessels
+        .iter()
+        .filter(|v| v.is_fairing_shell && !v.detached)
+        .filter_map(|v| {
+            let connected: Vec<usize> = v
+                .docks
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.connected_to.is_some())
+                .map(|(pi, _)| pi)
+                .collect();
+            // 冻结语义：经「唯一 dock 口」undock；异常形态（多连接口）取首个
+            // 已连接口并 WARN——罩瓣投影构造下不发生。
+            if connected.len() > 1 {
+                tracing::warn!(
+                    "罩瓣 vessel `{}`（id={}）存在 {} 个已连接 dock，非度=1 构造；取首口抛离",
+                    v.name,
+                    v.id,
+                    connected.len()
+                );
+            }
+            connected
+                .first()
+                .map(|&port| (v.id, port, v.separation_impulse))
+        })
+        .collect();
+
+    let mut jettisoned = Vec::new();
+    for (id, port, sep) in targets {
+        jettisoned.extend(asm.undock(id, port, sep));
+    }
+    jettisoned
+}
+
+/// v8 星箭分离（用户设计 2026-12-06「释放载荷」能力执行原语）：
+/// 载荷体（is_payload_unit && !detached 全局首个，M3 单载荷语义）与宿主舱段级
+/// undock 拆分，**焦点自动迁移载荷**——undock 前切 `asm.active`（separate_stage
+/// 同款技巧：keep 侧 = 含 active 分量），释放后 Slice focus 跟载荷、旧栈
+/// detached 漂离。分离速度读载荷级 `separation_impulse`（质量比分配在 undock
+/// 内，载荷得到 ≈v_design 1.5 m/s）。
+///
+/// **罩门禁**：装配内存在未抛罩瓣（is_fairing_shell && !detached）→ 拒绝
+/// （Err("FAIRING_STILL_ON")）——用户设计「没有释放整流罩时无法操作释放载荷」
+/// 的执行端把门（UI 置灰为第一道）。无已挂载荷 → Ok(空)（幂等，N9）。
+///
+/// 返回 = 拆走侧（旧箭体栈）vessel 下标列表（undock 语义；空 = 空操作）。
+pub fn release_payload(asm: &mut Assembly) -> Result<Vec<usize>, &'static str> {
+    // 门禁：罩未抛禁释放载荷
+    if asm
+        .vessels
+        .iter()
+        .any(|v| v.is_fairing_shell && !v.detached)
+    {
+        return Err("FAIRING_STILL_ON");
+    }
+    // M3：单载荷语义——装配序首个未释放且仍在挂接状态的载荷体
+    //（已释放载荷体不再有连接口，双重幂等：N9）
+    let Some(idx) = asm.vessels.iter().position(|v| {
+        v.is_payload_unit
+            && !v.detached
+            && v.docks.iter().any(|d| d.connected_to.is_some())
+    }) else {
+        return Ok(Vec::new()); // 幂等：无已挂载荷 = 空操作
+    };
+    let (port, sep, host_dock) = {
+        let v = &asm.vessels[idx];
+        let port = v
+            .docks
+            .iter()
+            .position(|d| d.connected_to.is_some())
+            .ok_or("PAYLOAD_NOT_DOCKED")?;
+        let host_dock = v.docks[port].connected_to.ok_or("PAYLOAD_NOT_DOCKED")?;
+        (port, v.separation_impulse, host_dock)
+    };
+    // **从宿主侧 undock**（2026-12-08 真机实证修复「S1 上飞穿载荷」）：
+    // undock 分离方向恒取 `−idx.docks[port].dir`，隐含约定「leave = idx 侧」
+    // ——以载荷为 idx 时 active=载荷使 keep=载荷侧、leave=宿主栈违约，宿主栈
+    // 拿 +dir（朝载荷）上飞穿载荷、载荷反被推向旧栈（相对合拢 vsep）。宿主
+    // 口 dir 指向载荷（外侧），leave=宿主栈沿 −dir 下离、载荷反冲远离，方向
+    // 归正。sep 仍读载荷级 separation_impulse；keep/leave 两侧集合与质量分配
+    // 角色不变（leave=宿主栈），返回值仍 = 拆走侧旧栈下标列表。
+    let (host_id, host_port) = host_dock;
+    // 焦点迁移（undock 前切 active；undock keep 侧 = 含 active 分量 → 载荷）
+    asm.active = idx;
+    Ok(asm.undock(host_id, host_port, sep))
+}
+
 #[cfg(test)]
 mod tests;

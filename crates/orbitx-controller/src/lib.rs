@@ -22,7 +22,9 @@
 pub mod base;
 pub mod capability;
 pub mod factory;
+pub mod killrot;
 pub mod rcs;
+pub mod rcs_dump;
 pub mod separation;
 pub mod target;
 pub mod throttle;

@@ -13,6 +13,16 @@ pub enum InputCmd {
         roll: f64,
     },
     Separate,
+    /// 抛罩（`payload_satbus` R-3，03 §2.5 冻结）：装配内全部罩瓣级一次全抛
+    /// （按 `is_fairing_shell && !detached` 全局解析；无罩瓣空操作）。Godot
+    /// 激活序列补抛 / 手动兜底命令链。**枚举落点归 INS-OC**（03 §3.2 R-3 划界：
+    /// OC 只加枚举/proto；session `apply_input` 接线臂归 INS-OR）。
+    Jettison,
+    /// v8 星箭分离（用户设计「释放载荷」；oneof 9 占号 2026-12-06 永不复用）：
+    /// 载荷体（is_payload_unit 全局首个，M3 单载荷语义）undock + 焦点切载荷 +
+    /// RCS 随激活。罩门禁：装配内存在未抛罩瓣 → 拒绝（Err FAIRING_STILL_ON，
+    /// 执行端把门；GD UI 置灰为第一道）。
+    ReleasePayload,
     SetGravityTurn {
         enabled: bool,
     },

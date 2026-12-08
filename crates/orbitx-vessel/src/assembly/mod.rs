@@ -14,7 +14,7 @@ mod aero_geom;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::aero::{
     compute_aero_forces, compute_rocket_aero, slew_deploy, update_leeward_sheltered,
@@ -43,6 +43,17 @@ use crate::thruster::G0;
 use self::aero_geom::{compute_cluster_aero_geom, ClusterAeroGeom};
 
 pub use crate::diagnostics::FlightDiagnostics;
+
+/// 限频告警登记表（每 vessel 一次）：RCS 电平非零但独立气源 0 的死态告警。
+/// 进程级一次性——同 id 跨装配（测试夹具）也只告一次，运行时无害。
+static RCS_NO_GAS_WARNED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+/// 限频告警工具：首次返回 true 并登记，后续同 key 返回 false。
+fn warn_once(key: u64, set: &'static OnceLock<Mutex<HashSet<u64>>>) -> bool {
+    let m = set.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(key)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StepThrustTelem {
@@ -395,10 +406,11 @@ impl Assembly {
 
     /// 分离最底层未分离级（兼容旧 API）：对其与上级的连接口调用 `undock`。
     pub fn separate_stage(&mut self) -> usize {
+        // v8 分体：罩瓣不作为底级候选（vessels 序可能罩瓣在前——顺序脆弱）。
         let bottom = self
             .vessels
             .iter()
-            .position(|v| !v.detached)
+            .position(|v| !v.detached && !v.is_fairing_shell)
             .unwrap_or(self.active);
         let attached = self.vessels.iter().filter(|v| !v.detached).count();
         if attached <= 1 {
@@ -407,10 +419,29 @@ impl Assembly {
 
         let bottom_id = self.vessels[bottom].id;
         let sep = self.vessels[bottom].separation_impulse;
-        let port = match self.vessels[bottom]
+        // v8 分体（用户实测 2026-12-06「空格误抛罩瓣」）：罩瓣径向挂当前级
+        // （舱段体跟对当前级后，罩瓣 dock 与轴向延续口同挂在底级上）——
+        // 「第一个已连接口」顺序脆弱，会命中罩瓣径向口。同轴底级分离必须
+        // 找**非罩瓣**延续口（轴向栈延续）；全为罩瓣口 = 无同轴延续，空操作。
+        let port = match self
+            .vessels[bottom]
             .docks
             .iter()
-            .position(|d| d.connected_to.is_some())
+            .enumerate()
+            .find(|(_, d)| {
+                let Some((mate_id, _)) = d.connected_to else {
+                    return false;
+                };
+                // 非罩瓣（径向口顺序脆弱）且**非载荷体**（载荷分界不是级间
+                // 分离点——载荷释放走 release_payload 专属通道）。
+                self.vessel_index_by_id(mate_id)
+                    .map(|mi| {
+                        let m = &self.vessels[mi];
+                        !m.is_fairing_shell && !m.is_payload_unit
+                    })
+                    .unwrap_or(true)
+            })
+            .map(|(p, _)| p)
         {
             Some(p) => p,
             None => return self.active,
@@ -711,17 +742,23 @@ impl Assembly {
             (0.0, 0.0, 1.0)
         };
 
-        // 步初燃料折扣（整级罐池、多引擎统一 s）并冻结推力；同步填推力遥测 scratch。
+        // 步初推力折扣并冻结推力；同步填推力遥测 scratch。**双源口径**
+        // （2026-12-07 v1.5 独立气源）：主推吃罐池 `s_fuel`（fuel_thrust_scale
+        // 已收窄为主推 mdot），RCS 吃独立气源 `s_gas`（rcs_gas_thrust_scale）
+        // ——RCS 不再抢主推燃料、不吃罐池 η，气尽独立归零。
         let mut thrust_by_comp: Vec<(usize, Vec3, Vec3)> = Vec::new();
-        let mut consume_by_vessel: Vec<(usize, f64)> = Vec::new();
+        let mut consume_by_vessel: Vec<(usize, f64, f64)> = Vec::new();
+        let mut rcs_scales: Vec<(usize, f64)> = Vec::new();
         let mut thrust_telem: HashMap<usize, StepThrustTelem> = HashMap::new();
         for (ci, c) in components.iter().enumerate() {
             let vi = c.vessel_index;
             let s_fuel = self.vessels[vi].fuel_thrust_scale(p_amb, dt);
+            let s_gas = self.vessels[vi].rcs_gas_thrust_scale(p_amb, dt);
             let com = self.vessels[vi].com_body();
             let mut f = Vec3::ZERO;
             let mut m = Vec3::ZERO;
             let mut mdot = 0.0;
+            let mut rcs_mdot = 0.0;
             let mut thrust_scale_w = 0.0;
             let mut thrust_scale_sum = 0.0;
             let mut isp_w = 0.0;
@@ -729,15 +766,37 @@ impl Assembly {
             {
                 let v = &self.vessels[vi];
                 let eta = v.eta_pool();
-                for t in &v.thrusters {
-                    if t.level > 0.0 && s_fuel > 0.0 {
-                        let thrust = t.current_thrust(p_amb) * s_fuel;
+                let n_main = v.n_main_thrusters.min(v.thrusters.len());
+                // 诊断（2026-12-07 真机「喷而不动」教训）：RCS 电平非零但气量 0
+                // = 物理推力恒零，而 puff/切片回显是**指令侧**照常播放——死态在
+                // 命令面不可见。限频告警（每 vessel 一次）落 runtime 日志。
+                let rcs_demanded = v.thrusters[n_main..].iter().any(|t| t.level > 0.0);
+                if rcs_demanded && s_gas <= 0.0 && warn_once(v.id, &RCS_NO_GAS_WARNED) {
+                    tracing::warn!(
+                        "[rcs-diag] vessel '{}' (id {}): RCS 电平非零但独立气源为 0（未装载 rcs_gas_kg 或气尽）→ 物理推力恒零、喷口只放空炮；请给该级装载 rcs_gas_kg",
+                        v.name,
+                        v.id
+                    );
+                }
+                rcs_scales.push((vi, s_gas));
+                for (ti, t) in v.thrusters.iter().enumerate() {
+                    let is_rcs = ti >= n_main;
+                    let s = if is_rcs { s_gas } else { s_fuel };
+                    if t.level > 0.0 && s > 0.0 {
+                        let thrust = t.current_thrust(p_amb) * s;
                         let dir = t.current_dir();
                         let fb = dir * thrust;
                         f += fb;
                         m += cross(t.pos - com, fb);
                         let isp_e = t.effective_isp(p_amb);
-                        mdot += orbitx_dynamics::propulsion::mass_flow_rate_eff(thrust, isp_e, eta);
+                        if is_rcs {
+                            rcs_mdot +=
+                                orbitx_dynamics::propulsion::mass_flow_rate(thrust, isp_e);
+                        } else {
+                            mdot += orbitx_dynamics::propulsion::mass_flow_rate_eff(
+                                thrust, isp_e, eta,
+                            );
+                        }
                         let w = thrust.max(0.0);
                         if w > 0.0 {
                             thrust_scale_w += w;
@@ -763,9 +822,14 @@ impl Assembly {
             if f.length() > 0.0 || m.length() > 0.0 {
                 thrust_by_comp.push((ci, f, m));
             }
-            if mdot > 0.0 {
-                consume_by_vessel.push((vi, mdot * dt));
+            if mdot > 0.0 || rcs_mdot > 0.0 {
+                consume_by_vessel.push((vi, mdot * dt, rcs_mdot * dt));
             }
+        }
+        // 冻结本步 RCS 门控系数（切片有效电平口径 = 指令电平 × 此值；
+        // 气柱视觉与真实出力对齐——2026-12-07 真机「喷而不动」教训）。
+        for (vi, s) in &rcs_scales {
+            self.vessels[*vi].rcs_gas_scale_frozen = *s;
         }
 
         let aero_vi = aero_vessel_index.min(self.vessels.len().saturating_sub(1));
@@ -994,8 +1058,9 @@ impl Assembly {
             );
         }
 
-        for (vi, amount) in consume_by_vessel {
-            self.vessels[vi].consume_fuel_pool(amount);
+        for (vi, fuel_amount, gas_amount) in consume_by_vessel {
+            self.vessels[vi].consume_fuel_pool(fuel_amount);
+            self.vessels[vi].consume_rcs_gas(gas_amount);
             self.vessels[vi].refresh_pmi();
         }
     }
@@ -1038,6 +1103,33 @@ impl Assembly {
     /// 未分离级数量。
     pub fn stage_count(&self) -> usize {
         self.vessels.iter().filter(|v| !v.detached).count()
+    }
+
+    /// 是否存在**真实级间边界**：∃ attached 非罩瓣船，其某连接口的 mate 为
+    /// attached 非罩瓣**非载荷体**船。
+    ///
+    /// v8 分体语义（用户实测 2026-12-06「单级+载荷舱空格必须零动作」）：
+    /// 载荷体/罩瓣是载荷模块内部结构（舱段体跟对当前级），不计入级间分离——
+    /// 载荷释放走 `release_payload` 专属通道（罩门禁+焦点迁移+RCS），罩瓣
+    /// 走 Jettison 通道；手动 Separate 的同轴底级只认非载荷/非罩瓣之间的
+    /// 轴向分界（如 芯级↔二级）。单级+载荷舱装配 → false → 空格零动作。
+    pub fn has_coaxial_stage_boundary(&self) -> bool {
+        self.vessels.iter().enumerate().any(|(i, v)| {
+            if v.detached || v.is_fairing_shell {
+                return false;
+            }
+            v.docks.iter().any(|d| {
+                let Some((mate_id, _)) = d.connected_to else {
+                    return false;
+                };
+                self.vessel_index_by_id(mate_id)
+                    .map(|mi| {
+                        let m = &self.vessels[mi];
+                        !m.detached && !m.is_fairing_shell && !m.is_payload_unit
+                    })
+                    .unwrap_or(false)
+            })
+        })
     }
 
     /// 当前活动级名称。

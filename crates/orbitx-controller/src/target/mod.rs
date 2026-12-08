@@ -170,6 +170,19 @@ pub struct TargetController {
     /// RCS 姿态参与开关（客户端 R 键；Runtime 经 `set_rcs_enabled` 下发）。
     /// 开启且船有 RCS 组时，tick 内按姿态误差驱动 RCS 三轴辅助收敛。
     rcs_enabled: bool,
+    /// 反指大角翻转机动（2026-12-08）：Some((通道 0=Pitch/X 1=Yaw/Y 2=Bank/Z,
+    /// 符号 ±1)) = 单通道恒速翻转中。进入：机头-目标夹角 > 150°（nose_dir_error
+    /// 反指邻域病态）；通道 = 世界系最小旋转轴的体架分量最大者（其余两轴速率
+    /// 制动——多通道跟踪世界轴实测慢速离轴翻滚，体架需求随体姿漂移互馈）。
+    /// 单轴旋转 = 主轴旋转（对称惯量欧拉耦合为零）+ 制动轴阻尼扰动 = 稳定。
+    /// 退出：夹角 < 5° 交回常规级联（收拾残余偏差——单轴扫掠平面与目标的
+    /// 轴失配残余 ≤ ~90°，良态可收敛）。
+    flip_drive: Option<(u8, f64)>,
+    /// 滚转误差连续化锁存（2026-12-08）：滚转目标与读数差 ±180° 时 wrap 符号
+    /// 歧义（滚转空间的反指）——环路绕 ±180 边界来回打。连续化 = 本帧连续误差
+    /// = 上帧连续误差 + wrap(本帧原始 − 上帧原始)（穿越 ±180 不换方向）。
+    roll_err_cont: f64,
+    roll_err_prev_raw: Option<f64>,
 }
 
 impl TargetController {
@@ -182,6 +195,9 @@ impl TargetController {
             yaw_cmd: 0.0,
             nose_cmd: None,
             rcs_enabled: false,
+            flip_drive: None,
+            roll_err_cont: 0.0,
+            roll_err_prev_raw: None,
         }
     }
 
@@ -190,6 +206,9 @@ impl TargetController {
     }
     pub fn set_mode(&mut self, mode: TargetMode) {
         self.mode = mode;
+        // 换目标/换模式：翻转通道选择作废（新目标重评估）；滚转连续化重置。
+        self.flip_drive = None;
+        self.roll_err_prev_raw = None;
     }
     pub fn rcs_enabled(&self) -> bool {
         self.rcs_enabled
@@ -407,52 +426,205 @@ impl Controller for TargetController {
             None => base.apply_tvc_stack(pitch_t, yaw_t, dt),
         }
 
-        // RCS 姿态参与段：开关开启且船有 RCS 组时，按姿态误差驱动 RCS 三轴辅助
-        // 收敛（bang-bang 满档 + 死区）。roll 仅 RCS 可执行（无差动矢量/气动翼）。
-        // 误差 = 目标 − 当前角（attitude_errors 返回当前偏角非差值）；roll 差按
-        // ±π wrap。组为空时无操作（无 RCS 设施 → 只有 TVC 生效）。
-        if self.rcs_enabled {
-            const RCS_DEADZONE: f64 = 0.5_f64.to_radians();
-            let mut r_err = roll_t - base.roll_angle();
-            if r_err > std::f64::consts::PI {
-                r_err -= std::f64::consts::TAU;
-            } else if r_err < -std::f64::consts::PI {
-                r_err += std::f64::consts::TAU;
+        // RCS 姿态参与段（2026-12-07 级联位置→速率环重写 + 本轮仲裁/比例化）：
+        // need = 体轴剩余旋转分量（rad）：pitch/yaw 取 nose_dir_error 的**原值**
+        // （(0,1,0)×d_body 的 X/Z 分量——本身即"需要的旋转"，无 Euler 符号歧义；
+        // TVC 槽的取反版只服务万向节符号约定）；roll 取 r_err（绕体 Y）。
+        // ω_des = clamp(K·need)；w_err = ω_des − ω_axis（同体轴直接相减，跨约定
+        // 零映射）；**比例电平** level = t_sign(axis)·clamp(w_err/W_SAT, ±1)——
+        // 速率误差线性映射（旧 ±1 满档 bang-bang 在速率死区边缘反复全档脉冲
+        // 互咬 = 抖振根源；Orbiter killrot 同为连续电平 arot/mam 口径）。
+        // t_sign 运行时实测（killrot::axis_pos_level_torque_sign 组净力矩投影），
+        // 布局变化自校准（2026-12-07 RCS 装载 z 翻转后仍成立）。
+        // **仲裁（TVC 主，RCS 专滚转 + 兜底）**：`tvc::stack_has_authority`（lit 集
+        // 内存在带矢量且推力>0 的引擎，与 TVC 执行链同口径）为真 → pitch/yaw
+        // 两轴归 TVC，RCS 仅驱动滚转（Yaw 通道 = 绕体 +Y，TVC 无滚转执行机构）；
+        // TVC 不可用（熄火/无矢量/无组）→ RCS 三轴兜底。开关关或无组时三轴全 0
+        // ——**每 tick 显式清零**（旧版 rcs_enabled=false 直接 skip，末次电平
+        // 锁存 = 喷口持续点火）。
+        let group_ids: Vec<String> = base
+            .caps()
+            .rcs_groups
+            .iter()
+            .map(|g| g.id.clone())
+            .collect();
+        if !group_ids.is_empty() && !self.rcs_enabled {
+            // 开关关：三轴显式清零（防末次电平锁存）。
+            for id in &group_ids {
+                base.set_rcs(id, RotAxis::Pitch, 0.0);
+                base.set_rcs(id, RotAxis::Bank, 0.0);
+                base.set_rcs(id, RotAxis::Yaw, 0.0);
             }
-            let group_ids: Vec<String> = base
-                .caps()
-                .rcs_groups
-                .iter()
-                .map(|g| g.id.clone())
-                .collect();
-            // 方向目标：旋转矢量槽取反（TVC 槽 = 当前−目标；RCS = 目标−当前）。
-            // 角度目标：沿用 asin 读数差。
-            let (p_err, y_err) = match dir_target {
+        } else if !group_ids.is_empty() {
+            const RCS_ANGLE_DEADZONE: f64 = 0.5_f64.to_radians();
+            const RCS_W_MAX: f64 = 0.15; // 速率限幅 [rad/s]（≈8.6°/s，RCS 温和档）
+            const RCS_K: f64 = 0.8; // 位置→速率增益 [1/s]
+            const RCS_W_DEADZONE: f64 = 0.01; // 速率死区 [rad/s]
+            const RCS_W_SAT: f64 = 0.25; // 电平饱和速率 [rad/s]：|w_err| 达此值即满档
+            // 反指翻转机动阈值：进入 > 150°（反指锥）、退出 < 5°（常规级联
+            // 末段精修）。单通道主轴旋转驱动（见状态字段注）。
+            let rcs_flip_enter_cos = 150_f64.to_radians().cos();
+            let rcs_flip_exit_cos = 5_f64.to_radians().cos();
+            // 翻转速率：梯形剖面（2026-12-08 手感调优）——远段恒速
+            // RCS_FLIP_W_MAX（0.3 rad/s ≈ 17°/s，plant 横向 α≈0.022 支撑，
+            // 178° 翻转 ~24s → ~15s）；近段比例减速（K·angle_remaining），
+            // <5° 退出时残速 ≈ K×5° ≈ 0.07 与常规环需求匹配 = 无过冲回摆。
+            const RCS_FLIP_W_MAX: f64 = 0.3;
+            let rcs_flip_w = |angle_remaining: f64| -> f64 {
+                (RCS_K * angle_remaining).clamp(0.0, RCS_FLIP_W_MAX)
+            };
+            // 滚转误差连续化（2026-12-08）：wrap 到 [−π,π] 的原始误差在 ±180
+            // 处符号歧义（滚转空间的反指——翻转机动后滚转读数恰落 ±180 时
+            // 环路绕边界来回打）。连续化 = 上帧连续误差 + wrap(本帧原始差)，
+            // 穿越 ±180 不换方向（长路径一致续航）。
+            let r_err_raw = roll_t - base.roll_angle();
+            let r_err_wrap = if r_err_raw > std::f64::consts::PI {
+                r_err_raw - std::f64::consts::TAU
+            } else if r_err_raw < -std::f64::consts::PI {
+                r_err_raw + std::f64::consts::TAU
+            } else {
+                r_err_raw
+            };
+            let r_err = match self.roll_err_prev_raw {
+                Some(prev) => self.roll_err_cont + (r_err_wrap - prev).clamp(
+                    -std::f64::consts::PI,
+                    std::f64::consts::PI,
+                ),
+                None => r_err_wrap,
+            };
+            self.roll_err_cont = r_err;
+            self.roll_err_prev_raw = Some(r_err_wrap);
+            // need（体轴剩余旋转；**左手运动学 Sense 已修正**，2026-12-08 三重
+            // 机器实证：①翻转 ω.x>0 夹角 180→4.9 收敛 ②退出后 ω.x<0 发散
+            // ③线性化 d(pitch)/dt=−ω.x——三者一致 ⇒ ω 通道正方向 = 机头向
+            // −Z_body 倾，nose_dir_error 的 ep/ey（右手分解约定）**反号**：
+            // dir 路径取 **(−ep,−ey)**（与 TVC apply_tvc_stack_dir 同款——
+            // 旧注「只服务万向节符号」系误诊，实为运动学 Sense 修正）；
+            // None 路径的 −(pitch_t−p_cur) 已是修正后符号（保持）。
+            let (need_x, need_z) = match dir_target {
                 Some(d) => {
                     let (ep, ey) = base.nose_dir_error(d);
                     (-ep, -ey)
                 }
                 None => {
                     let (p_cur, y_cur) = base.attitude_errors();
-                    (pitch_t - p_cur, yaw_t - y_cur)
+                    (-(pitch_t - p_cur), -(yaw_t - y_cur))
                 }
             };
+            // roll：机器验证 d(roll_angle)/dt = −ω.y ⇒ 闭合需 ω.y = −K·err
+            //（旧 +K·need_y 使滚转读数背离目标 = 滚转通道同款反号）。
+            let need_y = -r_err;
+            // 角死区内清零需求（Hold 面收敛后 ω_des=0 → 持续刹车至静默，无抖振）。
+            let nz = |v: f64| if v.abs() <= RCS_ANGLE_DEADZONE { 0.0 } else { v };
+            let omega = base.omega();
+
+            // —— 反指大角翻转机动状态机（dir 路径；None 无 d̂ 不适用）——
+            // 进入：夹角 > 150°（nose_dir_error 反指邻域病态：误差方向随滚转
+            // 1:1 旋转 + 逐轴 clamp 方向塌缩 = 持续摆动，2026-12-08 真机实锤）。
+            // 通道 = 世界系最小旋转轴（cross(nose, d̂)；≈180° 退化回退「d̂ 垂直
+            // 分量」→ 再退化体 +X，同 π 分支约定）的体架分量最大者。
+            // 退出：夹角 < 5° 交回常规级联（收拾残余——单轴扫掠平面与目标的
+            // 轴失配残余 ≤ ~90°，良态可收敛）。
+            let (bx, by, bz) = base.body_axes();
+            let angle_remaining = match dir_target {
+                Some(d) => dot(by, d.unit()).clamp(-1.0, 1.0).acos(),
+                None => 0.0,
+            };
+            if dir_target.is_none() {
+                self.flip_drive = None;
+            } else {
+                let d = dir_target.unwrap().unit();
+                let cos_a = dot(by, d); // 机头(+Y)·目标 的 cos
+                if cos_a > rcs_flip_exit_cos {
+                    // 退出：< 5° 交回常规级联。
+                    self.flip_drive = None;
+                } else if self.flip_drive.is_none() && cos_a < rcs_flip_enter_cos {
+                    // 进入：世界系最小旋转轴 → 体架分量最大通道。
+                    let mut axis_w = cross(by, d);
+                    if axis_w.length2() < 1e-8 {
+                        axis_w = d - by * dot(d, by);
+                    }
+                    if axis_w.length2() < 1e-8 {
+                        axis_w = bx;
+                    }
+                    let comps = (dot(axis_w, bx), dot(axis_w, by), dot(axis_w, bz));
+                    let (idx, sign) = if comps.0.abs() >= comps.1.abs()
+                        && comps.0.abs() >= comps.2.abs()
+                    {
+                        (0u8, comps.0.signum())
+                    } else if comps.1.abs() >= comps.2.abs() {
+                        (1u8, comps.1.signum())
+                    } else {
+                        (2u8, comps.2.signum())
+                    };
+                    self.flip_drive = Some((idx, sign));
+                }
+            }
+
+            // —— 三通道速率期望 ——
+            // 翻转中：单通道 ±W_MAX 恒速旋转（主轴旋转，欧拉耦合为零）+ 其余
+            // 两通道速率制动（wd=0 → 速率环阻尼全部扰动）。常规（< 5°）：need
+            // 向量 × K，横向模长统一钳 W_MAX（方向保持——逐轴独立 clamp 在大
+            // 误差多轴时把需求方向塌缩成 ±45° 对角线）；roll 纯量。
+            let (wd_x, wd_y, wd_z) = if let Some((idx, sign)) = self.flip_drive {
+                let w = sign * rcs_flip_w(angle_remaining);
+                match idx {
+                    1 => (0.0, w, 0.0),
+                    2 => (0.0, 0.0, w),
+                    _ => (w, 0.0, 0.0),
+                }
+            } else {
+                let mut wdx = RCS_K * nz(need_x);
+                let mut wdz = RCS_K * nz(need_z);
+                let mag = (wdx * wdx + wdz * wdz).sqrt();
+                if mag > RCS_W_MAX {
+                    let f = RCS_W_MAX / mag;
+                    wdx *= f;
+                    wdz *= f;
+                }
+                (
+                    wdx,
+                    (RCS_K * nz(need_y)).clamp(-RCS_W_MAX, RCS_W_MAX),
+                    wdz,
+                )
+            };
+            // 速率环：有效电平 = ts · clamp(w_err/W_SAT)（比例，替换旧 ±1 满档）。
+            let lvl = |w_des: f64, w: f64, ts: f64| -> f64 {
+                let w_err = w_des - w;
+                if w_err.abs() <= RCS_W_DEADZONE {
+                    0.0
+                } else {
+                    ts * (w_err / RCS_W_SAT).clamp(-1.0, 1.0)
+                }
+            };
+            // 仲裁判定：TVC 主 → pitch/yaw 兜底通道恒 0（滚转归 RCS 专属）。
+            let tvc_main = base.tvc_stack_available();
             for id in group_ids.iter() {
-                if p_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Pitch, p_err.signum());
+                // t_sign 按**组所属体**实测（RCS 组可属非活跃体——如释放前的
+                // 载荷体；用活跃体测会全 0 → 电平全零）。先只读收集三轴符号，
+                // 再写电平（免 &mut 冲突）。
+                let Some(g) = base
+                    .caps()
+                    .rcs_groups
+                    .iter()
+                    .find(|g| g.id == *id)
+                else {
+                    continue;
+                };
+                let Some(gv) = base.vessel_at(g.vessel_index) else {
+                    continue;
+                };
+                let ts_p = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Pitch);
+                let ts_b = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Bank);
+                let ts_y = crate::killrot::axis_pos_level_torque_sign(gv, RotAxis::Yaw);
+                let (lvl_p, lvl_b) = if tvc_main {
+                    (0.0, 0.0)
                 } else {
-                    base.set_rcs(id, RotAxis::Pitch, 0.0);
-                }
-                if y_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Yaw, y_err.signum());
-                } else {
-                    base.set_rcs(id, RotAxis::Yaw, 0.0);
-                }
-                if r_err.abs() > RCS_DEADZONE {
-                    base.set_rcs(id, RotAxis::Bank, r_err.signum());
-                } else {
-                    base.set_rcs(id, RotAxis::Bank, 0.0);
-                }
+                    (lvl(wd_x, omega.x, ts_p), lvl(wd_z, omega.z, ts_b))
+                };
+                base.set_rcs(id, RotAxis::Pitch, lvl_p);
+                base.set_rcs(id, RotAxis::Bank, lvl_b);
+                base.set_rcs(id, RotAxis::Yaw, lvl(wd_y, omega.y, ts_y));
             }
         }
     }

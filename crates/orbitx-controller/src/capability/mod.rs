@@ -164,8 +164,9 @@ impl ControlCapability {
                 kind: SeparationKind::StrapOnLeaf { vessel: vi, port },
             });
         }
-        // 同轴底级：多于一级未分离时存在。
-        if asm.stage_count() > 1 {
+        // 同轴底级：存在**真实级间边界**时存在（v8 分体：载荷体/罩瓣不计入
+        // 级数——单级+载荷舱装配无分离点，手动 Separate 零动作）。
+        if asm.has_coaxial_stage_boundary() {
             caps.separation_points.push(SeparationPoint {
                 id: "stage-sep".to_string(),
                 kind: SeparationKind::CoaxialStage,

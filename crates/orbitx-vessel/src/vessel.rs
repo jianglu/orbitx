@@ -49,6 +49,16 @@ pub struct Vessel {
     pub thrusters: Vec<Thruster>,
     /// 主推台数（`from_spec` 创建时的 thrusters 长度；RCS 追加在其后）。
     pub n_main_thrusters: usize,
+    /// RCS 独立气源装载初值 [kg]（单组元肼，Isp ≈220 s；2026-12-07 v1.5
+    /// 「每级一罐」用户裁定）。0 = 无气 → 声明 RCS 喷口零推。与主燃料罐池完全
+    /// 解耦：不进 `tanks_total_mass`、不吃 `fuel_thrust_scale`/罐池 η。
+    pub rcs_gas_max: f64,
+    /// RCS 气源当前余量 [kg]（耗尽门控见 `rcs_gas_thrust_scale`）。
+    pub rcs_gas_mass: f64,
+    /// 本步**实际应用**的 RCS 推力门控系数 s∈[0,1]（整步冻结，assembly 写入）。
+    /// 切片有效电平口径 = 指令电平 × 此值（气柱视觉/真实出力对齐；2026-12-07
+    /// 真机「喷而不动」教训：指令回显不过门控 → 气量 0 时 puff 照喷）。
+    pub rcs_gas_scale_frozen: f64,
     pub thruster_groups: Vec<ThrusterGroup>,
     pub docks: Vec<DockPort>,
     pub detached: bool,
@@ -61,6 +71,14 @@ pub struct Vessel {
     pub structural: Option<StructuralSpec>,
     /// 级蒙皮热涂层（空间热平衡；`None` = 运行时模块默认值）。
     pub thermal: Option<SkinThermalSpec>,
+    /// 该级是罩瓣级（F1/F2；payload_satbus 键名契约，架构文档 §2.1）。
+    /// 结构遮蔽判定 / 功能口投影 / `jettison_all` 目标解析的消费标记。
+    /// 缺省 false = 普通级。
+    pub is_fairing_shell: bool,
+    /// v8 分体：该级是载荷体独立级（P{n}；payload_satbus v8 键面）。
+    /// `release_payload` 目标解析 / 焦点迁移 / 工作流能力投影的消费标记。
+    /// 缺省 false = 普通级。
+    pub is_payload_unit: bool,
     /// 蒙皮温度 [K]（集总热模型状态，`thermal.rs` 积分；热失效判据输入）。
     /// 初值 = 台面标准环境温 288.15 K。
     pub skin_temp_k: f64,
@@ -120,6 +138,9 @@ impl Vessel {
             dry_mass: spec.dry_mass,
             dry_center: spec.dry_center,
             dry_inertia: spec.dry_inertia,
+            rcs_gas_max: spec.rcs_gas_kg,
+            rcs_gas_mass: spec.rcs_gas_kg,
+            rcs_gas_scale_frozen: 0.0,
             length: spec.length,
             radius: spec.radius,
             bottom_offset_m: spec.geometry().bottom_offset_m,
@@ -136,6 +157,11 @@ impl Vessel {
             destroyed: false,
             structural: spec.structural,
             thermal: spec.thermal,
+            // is_fairing_shell 透传（payload_satbus §2.1，INS-OR）：
+            // StageConfig → StageSpec → Vessel 全链同键名。
+            is_fairing_shell: spec.is_fairing_shell,
+            // v8 分体透传（同链同键名）。
+            is_payload_unit: spec.is_payload_unit,
             skin_temp_k: 288.15,
             flin_add: Vec3::ZERO,
             amom_add: Vec3::ZERO,
@@ -155,7 +181,7 @@ impl Vessel {
     }
 
     pub fn mass(&self) -> f64 {
-        self.dry_mass + self.tanks_total_mass()
+        self.dry_mass + self.tanks_total_mass() + self.rcs_gas_mass
     }
 
     /// 当前推进剂总质量 [kg]。
@@ -168,10 +194,12 @@ impl Vessel {
         self.tanks.iter().map(|t| t.max_mass).sum()
     }
 
-    /// 体坐标质心（原点 = 满载质心导出原点）。
+    /// 体坐标质心（原点 = 满载质心导出原点）。RCS 高压气源按与干重组态
+    /// 同位（dry_center）计入（每级一罐虚拟点质量；2026-12-07 v1.5）。
     pub fn com_body(&self) -> Vec3 {
-        let mut m_sum = self.dry_mass;
-        let mut acc = self.dry_center * self.dry_mass;
+        let base_m = self.dry_mass + self.rcs_gas_mass;
+        let mut m_sum = base_m;
+        let mut acc = self.dry_center * base_m;
         for t in &self.tanks {
             m_sum += t.mass;
             acc += t.pos * t.mass;
@@ -187,6 +215,7 @@ impl Vessel {
     pub fn inertia_about_com(&self) -> Vec3 {
         let com = self.com_body();
         let mut i = parallel_axis_diag(self.dry_inertia, self.dry_mass, self.dry_center, com);
+        i += parallel_axis_diag(Vec3::ZERO, self.rcs_gas_mass, self.dry_center, com);
         for t in &self.tanks {
             i += parallel_axis_diag(t.inertia_now(), t.mass, t.pos, com);
         }
@@ -221,10 +250,12 @@ impl Vessel {
         }
     }
 
-    /// 名义质量流 [kg/s]（含罐池 η；未含燃料不足折扣）。
+    /// 名义质量流 [kg/s]（含罐池 η；未含燃料不足折扣）。**仅主推**
+    /// （0..n_main）——RCS 走独立高压气源，见 [`Self::rcs_mass_flow_rate`]。
     pub fn mass_flow_rate(&self, pressure_pa: f64) -> f64 {
         let eta = self.eta_pool();
-        self.thrusters
+        let n_main = self.n_main_thrusters.min(self.thrusters.len());
+        self.thrusters[..n_main]
             .iter()
             .filter(|t| t.level > 0.0)
             .map(|t| {
@@ -235,7 +266,23 @@ impl Vessel {
             .sum()
     }
 
-    /// 燃料不足时的统一推力折扣 s∈[0,1]（整步冻结用）。
+    /// RCS 名义质量流 [kg/s]（独立高压气源口径：n_main 之后追加喷口，
+    /// η=1 不吃罐池效率；2026-12-07 v1.5「每级一罐」）。
+    pub fn rcs_mass_flow_rate(&self, pressure_pa: f64) -> f64 {
+        let n_main = self.n_main_thrusters.min(self.thrusters.len());
+        self.thrusters[n_main..]
+            .iter()
+            .filter(|t| t.level > 0.0)
+            .map(|t| {
+                let thr = t.current_thrust(pressure_pa);
+                let isp_e = t.effective_isp(pressure_pa);
+                prop::mass_flow_rate(thr, isp_e)
+            })
+            .sum()
+    }
+
+    /// 燃料不足时的统一推力折扣 s∈[0,1]（整步冻结用）。**仅主推**口径
+    /// （mass_flow_rate 已收窄为主推）；RCS 折扣走 [`Self::rcs_gas_thrust_scale`]。
     pub fn fuel_thrust_scale(&self, pressure_pa: f64, dt: f64) -> f64 {
         let fuel = self.tanks_total_mass();
         if fuel <= 1e-12 {
@@ -253,15 +300,61 @@ impl Vessel {
         }
     }
 
-    /// 当前总推力 [N]（含气压缩放；无燃料时为 0）。
-    pub fn current_thrust(&self, pressure_pa: f64) -> f64 {
-        if self.tanks_total_mass() <= 1e-12 {
+    /// RCS 气源不足时的统一推力折扣 s∈[0,1]（整步冻结用；独立高压气源，
+    /// 2026-12-07 v1.5）。气尽 → 0 = 声明 RCS 喷口零推。
+    pub fn rcs_gas_thrust_scale(&self, pressure_pa: f64, dt: f64) -> f64 {
+        if self.rcs_gas_mass <= 1e-12 {
             return 0.0;
         }
-        self.thrusters
-            .iter()
-            .map(|t| t.current_thrust(pressure_pa))
-            .sum()
+        let mdot = self.rcs_mass_flow_rate(pressure_pa);
+        if mdot <= 1e-12 || dt <= 0.0 {
+            return 1.0;
+        }
+        let need = mdot * dt;
+        if need <= self.rcs_gas_mass {
+            1.0
+        } else {
+            (self.rcs_gas_mass / need).clamp(0.0, 1.0)
+        }
+    }
+
+    /// 从独立气源扣量 [kg]（返回实际扣到量；门控由 rcs_gas_thrust_scale 承担）。
+    pub fn consume_rcs_gas(&mut self, mass: f64) -> f64 {
+        let got = mass.min(self.rcs_gas_mass).max(0.0);
+        self.rcs_gas_mass -= got;
+        got
+    }
+
+    /// RCS 气量余量百分比 [0,100]（无装载 = 0；slice 遥测口径）。
+    pub fn rcs_gas_percent(&self) -> f64 {
+        if self.rcs_gas_max <= 1e-12 {
+            0.0
+        } else {
+            (self.rcs_gas_mass / self.rcs_gas_max * 100.0).clamp(0.0, 100.0)
+        }
+    }
+
+    /// 当前总推力 [N]（双源门控：主推受燃料罐池、RCS 受独立气源；
+    /// 2026-12-07 v1.5）。
+    pub fn current_thrust(&self, pressure_pa: f64) -> f64 {
+        let n_main = self.n_main_thrusters.min(self.thrusters.len());
+        let main = if self.tanks_total_mass() <= 1e-12 {
+            0.0
+        } else {
+            self.thrusters[..n_main]
+                .iter()
+                .map(|t| t.current_thrust(pressure_pa))
+                .sum::<f64>()
+        };
+        let rcs = if self.rcs_gas_mass <= 1e-12 {
+            0.0
+        } else {
+            self.thrusters[n_main..]
+                .iter()
+                .map(|t| t.current_thrust(pressure_pa))
+                .sum::<f64>()
+        };
+        main + rcs
     }
 
     /// 设置主推油门指令（不覆盖 RCS 组内推进器）。
@@ -387,12 +480,23 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             efficiency: t.efficiency,
         })
         .collect();
+    // 坐标系加载边界（2026-12-06 用户实测「抛罩左右瓣交叉」根因）：sim.toml
+    // 的口位姿由导出器按 **Godot 右手系**（设计根系，scene.toml 同约定）写出，
+    // 而 orbitx 物理世界为**左手系**（GD 侧 CoordMap z 翻转单一边界）——横向
+    // 数字直读即镜像：对接期视觉走 scene.toml（Godot 帧）完全掩盖，一
+    // detach，体 telem 经 CoordMap 翻回 Godot 就跳到镜像侧 = 分离体视觉交叉
+    // （轴向 dock 的 y 分量不受 z 翻转影响，故轴上周转了数月才现形）。
+    // 口 pos/dir 在此做 z 分量翻转（S·v·S 的向量形式）= 单一边界装载；
+    // rot 为滚转参考（轴向语义），不翻。RCS 喷口同为 Godot 设计根系声明数据，
+    // **同根因同待遇**：2026-12-07 RCS_FRAME_AUDIT 裁定在 `add_declared_rcs`
+    // 入口做同款 z 翻转（rcs/mod.rs，机器定值见 runs/RCS_FRAME_AUDIT/），
+    // 本处不重复处理——「另行审计」欠账已收口。
     let docks = cfg.docks.as_ref().map(|ds| {
         ds.iter()
             .map(|d| {
                 DockPort::with_rot(
-                    Vec3::new(d.pos[0], d.pos[1], d.pos[2]),
-                    Vec3::new(d.dir[0], d.dir[1], d.dir[2]),
+                    Vec3::new(d.pos[0], d.pos[1], -d.pos[2]),
+                    Vec3::new(d.dir[0], d.dir[1], -d.dir[2]),
                     Vec3::new(d.rot[0], d.rot[1], d.rot[2]),
                 )
             })
@@ -464,6 +568,13 @@ pub fn stage_spec_from_config(cfg: &orbitx_config::StageConfig) -> StageSpec {
             emissivity: t.emissivity,
             areal_heat_capacity_j_m2k: t.areal_heat_capacity_j_m2k,
         }),
+        // is_fairing_shell 透传（payload_satbus 键名契约 §2.1）：sim.toml
+        // SimStage.is_fairing_shell → StageConfig 同名键 → StageSpec → Vessel。
+        is_fairing_shell: cfg.is_fairing_shell,
+        is_payload_unit: cfg.is_payload_unit,
+        // RCS 独立高压气源透传（2026-12-07 v1.5「每级一罐」）：sim.toml
+        // SimStage.rcs_gas_kg → StageConfig → StageSpec → Vessel。缺省 0 = 无气。
+        rcs_gas_kg: cfg.rcs_gas_kg.unwrap_or(0.0),
     }
 }
 

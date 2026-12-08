@@ -93,6 +93,55 @@
 速度计天然免疫。**遮蔽规则**：整流罩只遮蔽气动量——罩内 payload 的
 q/temp 不进级 min，触地 Δv 与承载极限**不遮蔽**（冲击非气动量）。
 
+## 2.5 罩瓣遮蔽规则（payload_satbus R-5.3，2026-12-04）
+
+**判定谓词（冻结）**：`fairing_shielded(asm, vi)` = 本 vessel **未分离** 且存在已连接
+mate 满足 `mate.is_fairing_shell && !mate.detached`——即「**直连罩瓣 stage 的
+vessel，对接期**」。罩瓣自身（`is_fairing_shell = true` 的级）**不自遮蔽**（它就是罩，
+以罩级极限全量受判）。实现落点：`orbitx-runtime/src/structural/mod.rs`（步 1.5 预计算
+逐 vessel 谓词；`orbitx-vessel` `is_fairing_shell` 透传链 StageConfig → StageSpec →
+Vessel）。
+
+**注入点（两处，其余维度不动）**：
+1. **热积分（步 2）**：被遮蔽 vessel 的蒙皮气动加热项置零——`q_aero = 0.0`（空间热
+   环境与纯气动两分支统一置零）；**空间热项 `q_space` 保留**（太阳辐照/行星红外/
+   反照与遮蔽无关）。物理语义：驻点气动热流由罩壳承担（罩瓣自身正常积分加热）。
+2. **瞬时判定（步 3）**：被遮蔽 vessel **跳过仅动压判定与热失效判定**；**过载判定与
+   触地 Δv 不遮蔽**（冲击非气动量，§2 既有教义）。
+
+**抛罩后**：罩瓣 `detached` → 谓词恒 false → 模块以自身（载荷级）极限**全量受判**；
+大气内抛罩 q 超限走现成 P5.4 链（`ExplosionEventTelem` + BFS 0.3s + crash_msg
+「结构解体：动压超限」），**零新爆炸机制**。已脱离的罩瓣不入模块解体链（链沿 dock
+图传播，抛罩后对接边已断——链图 = 模块及其仍连接体）。
+
+**两级极限值表（罩级 / 载荷级，PLAN_1 值；落值链 = FairingComponent `structural`
+（罩级）+ 模块级 StructuralComponent（载荷级），INS-NUM `verify_part_calibration.py`
+唯一数值口径 → simrocket 投影 → sim.toml `[stages.structural]`）**：
+
+| 维度 | 罩瓣级（F1/F2，`is_fairing_shell = true`） | 载荷级（模块本体） |
+|---|---|---|
+| 动压 `max_dynamic_pressure_pa` | 45,000 Pa | 30,000 Pa |
+| 蒙皮温度 `max_temp_k` | 450 K | 350 K |
+| 承载 `max_load_accel_mps2` | `max_load_n 75,000 N ÷ m_sup` | `max_load_n 215,000 N ÷ m_sup` |
+| 触地 `max_touchdown_dv_mps` | `J_cap 4,779 N·s ÷ m_sup` | `J_cap 13,684 N·s ÷ m_sup` |
+
+> 上表四行为**机器冻结值**（2026-12-05 验收同步）：来源 = INS-NUM
+> `verify_part_calibration.py` §8.5 结构两级极限段当前输出（罩级 75,000 N /
+> J_cap 4,779 N·s；载荷级 215,000 N / J_cap 13,684 N·s；q/temp 字面不变）——
+> 脚本为唯一数值口径，本文档表值随其重跑联动，禁止手改。承载/触地两行随
+> `m_sup`（挂接子树满载）派生为级阈值（§2 推导口径）；此二值为 payload_satbus
+> 示例定值（工程配额声明，来源双落档见新零件一页），非逐案例精确校准。
+
+**配对差分验收口径（R-5 / WB-1）**：同一飞行剖面探针，diagnostics 机器读数
+`q ∈ (30, 45] kPa` 带内——对接态模块**必须存活**、抛罩态模块**必须解体**
+（ExplosionEventTelem + crash_msg「结构解体：动压超限」逐字）；两个 profile 仅
+「是否触发抛罩」一个变量。机器自测：
+- 单测 `structural::tests::wb1_paired_differential_docked_survives_jettisoned_breaks`
+  （进程内、确定性、自退短时程）；
+- 全链探针 `cargo run -p orbitx-runtime --example payload_satbus_probe -- --mode
+  wb1-paired`（真实 tick 管线，`--out` 机器可读 JSON 结论，自退）。
+
+
 ## 3. 热模型（`orbitx-dynamics/src/thermal.rs`，纯函数；2026-11-29 扩展为完整空间热平衡）
 
 统一能量平衡（单位总表面积口径）：

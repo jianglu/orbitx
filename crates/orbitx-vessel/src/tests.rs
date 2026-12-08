@@ -814,6 +814,8 @@ mod tests {
             length: 10.0,
             radius: 1.0,
             separation_impulse: 0.0,
+            // 独立高压气源（2026-12-07 v1.5）：RCS 推力受气源门控，无气零推。
+            rcs_gas_kg: 100.0,
             ..Default::default()
         }
         .with_fuel(5000.0);
@@ -848,6 +850,64 @@ mod tests {
             omega.x.abs() > 1e-6,
             "RCS 应产生角速度: omega = {:?}",
             omega
+        );
+        // 有气出力 → 门控系数冻结 1.0（有效电平口径 = 指令 × 系数）。
+        assert!(
+            (asm.vessels[0].rcs_gas_scale_frozen - 1.0).abs() < 1e-9,
+            "有气时门控系数应为 1.0，got {}",
+            asm.vessels[0].rcs_gas_scale_frozen
+        );
+    }
+
+    /// RCS 门控系数冻结（2026-12-07 有效电平口径）：无气装载 + 指令非零 →
+    /// 系数冻结 0.0（切片有效电平 = 指令 × 0 = 气柱不显；死态有据可查）。
+    #[test]
+    fn rcs_gas_scale_zero_when_no_gas() {
+        use crate::stage::StageSpec;
+        use crate::rcs::{add_default_rcs, set_attitude_rot};
+        use crate::RotAxis;
+        use orbitx_dynamics::GravBody;
+        use orbitx_math::{Matrix3, Quat, StateVectors, Vec3};
+
+        let spec = StageSpec {
+            name: "rcs-nogas",
+            dry_mass: 5000.0,
+            thrusters: vec![],
+            length: 10.0,
+            radius: 1.0,
+            separation_impulse: 0.0,
+            // 无气装载（rcs_gas_kg 缺省 0）——真机「喷而不动」复现态。
+            rcs_gas_kg: 0.0,
+            ..Default::default()
+        }
+        .with_fuel(5000.0);
+        let mut asm = Assembly::new(
+            &[spec],
+            StateVectors {
+                pos: Vec3::new(0.0, 0.0, 6_371_000.0),
+                vel: Vec3::ZERO,
+                omega: Vec3::ZERO,
+                r: Matrix3::IDENTITY,
+                q: Quat::IDENTITY,
+            },
+        );
+        add_default_rcs(&mut asm.vessels[0], 5.0, 10_000.0);
+        set_attitude_rot(&mut asm.vessels[0], RotAxis::Pitch, 1.0);
+
+        let earth = GravBody {
+            pos: Vec3::ZERO,
+            mass: 5.972e24,
+            size: 6_371_000.0,
+            jcoeff: vec![],
+            rotation: None,
+            pines: None,
+        };
+        asm.step(0.05, StepEnv::primary0(&[earth.clone()]));
+        // 指令非零（level 1.0 写在组上）但门控系数 0 = 物理推力恒零。
+        assert!(
+            asm.vessels[0].rcs_gas_scale_frozen.abs() < 1e-12,
+            "无气时门控系数应冻结 0.0，got {}",
+            asm.vessels[0].rcs_gas_scale_frozen
         );
     }
 

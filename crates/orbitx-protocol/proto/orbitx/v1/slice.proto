@@ -73,6 +73,33 @@ message Slice {
   bool has_attitude_target = 57;
   // 爆炸事件队列（PLAN_2 结构解体；TTL 语义同 separated_events，消费端去重）。
   repeated ExplosionEvent explosion_events = 58;
+  // 级段激活事件 TTL 队列快照（payload_satbus R-6；TTL 语义同 separated_events：
+  // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重）。stage = 机制名（S 序号，
+  // 全链不变）。
+  repeated StageActivated stage_activated_events = 59;
+  // v8 帆板事件 TTL 队列快照（solar ActionDrive；TTL 语义同 stage_activated_events：
+  // 窗口内每片重发，消费端按 (born_t_ms, stage) 去重，重复展开/收起幂等）。
+  // stage = 机制名（载荷级 P 序号，全链不变）。
+  repeated SolarEvent solar_events = 60;
+}
+
+// 单次帆板事件（payload_satbus v8，队列元素）：solar 驱动器命中（hold 型每拍
+// 重入，runtime 按 (stage, deploy) 去重保留最新 born_step）。
+message SolarEvent {
+  // 事件产生物理步的时间戳 [ms]（runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 目标级名（机制名，载荷级 P 序号；呈现层经 caps display_name 映射，不经本键）。
+  string stage = 2;
+  // true = 展开（正播）/ false = 收起（倒播）。
+  bool deploy = 3;
+}
+
+// 单次级段激活事件（payload_satbus R-6，队列元素）：主节点首次迁移 Active。
+message StageActivated {
+  // 事件产生物理步的时间戳 [ms]（runtime 权威派生）。
+  uint64 born_t_ms = 1;
+  // 激活的级名（机制名，S 序号；呈现层经 caps display_name 映射，不经本键）。
+  string stage = 2;
 }
 
 // 单次爆炸事件（PLAN_2 结构解体）：一级 destroyed + VFX 触发。
@@ -203,6 +230,34 @@ message StageTelem {
   uint32 vessel_index = 10;
   // 实际推力开度 0..1（thrusters level 逐拍采样，供尾焰等可视化）。
   double throttle = 11;
+  // 逐 vessel RCS 轴电平（payload_satbus R-7；带符号连续比例电平 [−1,+1]，
+  // v1.5 TargetController 比例化；旧档/直驱仍可为 ±1，
+  // 真值 = 正负组 get_group_level 之差；符号约定表冻结于架构文档 §2.2：
+  // rot_x +1 → AttBankRight、rot_y +1 → AttPitchUp、rot_z +1 → AttYawRight、
+  // lin_x +1 → AttRight、lin_y +1 → AttUp、lin_z +1 → AttForward；Godot puff
+  // 镜像经 WB-15 对拍钉死）。proto3 缺省 0 = 无 RCS / 旧 runtime 未填。
+  double rcs_rot_x = 12;
+  double rcs_rot_y = 13;
+  double rcs_rot_z = 14;
+  double rcs_lin_x = 15;
+  double rcs_lin_y = 16;
+  double rcs_lin_z = 17;
+  // v8 分体：该级是载荷体独立级（P{n}）。消费方：GD 释放识别（detached 翻沿
+  // ∧ is_payload_unit → 焦点/RCS 派生）/ 载荷舱面板态 / 任务侧。proto3 缺省
+  // false = 普通级（旧 runtime 零回归）。
+  bool is_payload_unit = 18;
+  // RCS 独立高压气源余量百分比 [0,100]（2026-12-07 v1.5「每级一罐」）。
+  // proto3 缺省 0 = 无装载 / 旧 runtime 未填。
+  double rcs_gas_percent = 19;
+  // 本步实际应用的 RCS 推力门控系数 [0,1]（2026-12-07 有效电平口径）：
+  // 气柱视觉真值 = rcs_rot/lin_* 指令电平 × 此值；proto3 缺省 0 = 旧 runtime
+  // 未填（消费端 puff 恒停 = 保守侧，零回归）。
+  double rcs_thrust_scale = 20;
+  // v8 载荷释放位（2026-12-08）：载荷体 = undock keep 侧，detached 恒 false
+  // （leave 侧才翻）——释放态走独立字段，勿混入 detached（其 GD 语义 = 视觉
+  // 已拆离主控根，stages[].detached 翻沿被分离扫掠消费 → 载荷视觉冻结）。
+  // proto3 缺省 false = 普通级 / 旧 runtime 零回归。
+  bool payload_released = 21;
 }
 
 message AttitudeTelem {

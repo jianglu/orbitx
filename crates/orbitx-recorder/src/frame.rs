@@ -242,6 +242,12 @@ pub enum FlightInput {
         roll: f64,
     },
     Separate,
+    /// 抛罩（payload_satbus R-3，`InputCmd::Jettison`）。旧录像无此 op，
+    /// 追加变体向后兼容（serde tag="op" 逐 op 解码）。
+    Jettison,
+    /// v8 星箭分离（`InputCmd::ReleasePayload`；载荷体 undock + 焦点迁移）。
+    /// 旧录像无此 op，追加变体向后兼容。
+    ReleasePayload,
     SetGravityTurn {
         enabled: bool,
     },

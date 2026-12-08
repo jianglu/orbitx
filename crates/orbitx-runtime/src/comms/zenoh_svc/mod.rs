@@ -123,6 +123,10 @@ fn inbound_from_proto(msg: Inbound) -> Option<RuntimeInbound> {
                     roll: a.roll,
                 },
                 InputKind::Separate(_) => InputCmd::Separate,
+                // 抛罩（payload_satbus R-3；枚举/proto 落点归 INS-OC，本映射行
+                // 同属 OC；apply_input 接线臂归 INS-OR）。
+                InputKind::Jettison(_) => InputCmd::Jettison,
+                InputKind::ReleasePayload(_) => InputCmd::ReleasePayload,
                 InputKind::SetGravityTurn(g) => InputCmd::SetGravityTurn { enabled: g.enabled },
                 InputKind::WorkflowIgnite(_) => InputCmd::WorkflowIgnite,
                 InputKind::SetRcsEnabled(r) => InputCmd::SetRcsEnabled { enabled: r.enabled },

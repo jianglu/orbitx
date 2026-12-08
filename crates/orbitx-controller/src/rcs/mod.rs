@@ -24,6 +24,12 @@ pub fn set_rcs(
     let Some(v) = asm.vessels.get_mut(vi) else {
         return;
     };
+    if std::env::var("RCS_TRACE").is_ok() && level.abs() > 0.0 {
+        tracing::warn!(
+            "[rcs-trace] set_rcs 写入: id={} axis={:?} level={} 组型={:?}",
+            group_id, axis, level, group.group_type
+        );
+    }
     set_attitude_rot(v, axis, level);
 }
 

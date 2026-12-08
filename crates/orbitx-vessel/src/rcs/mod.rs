@@ -72,7 +72,112 @@ impl ThrusterGroup {
     }
 }
 
+/// RCS 喷口 role → 推进器组映射（payload_satbus 契约 v1.4，架构文档 §2.1
+/// role 枚举表一一对应，无新枚举）。
+pub fn rcs_role_to_group(role: orbitx_config::RcsRole) -> ThrusterGroupType {
+    match role {
+        orbitx_config::RcsRole::PitchUp => ThrusterGroupType::AttPitchUp,
+        orbitx_config::RcsRole::PitchDown => ThrusterGroupType::AttPitchDown,
+        orbitx_config::RcsRole::YawLeft => ThrusterGroupType::AttYawLeft,
+        orbitx_config::RcsRole::YawRight => ThrusterGroupType::AttYawRight,
+        orbitx_config::RcsRole::BankLeft => ThrusterGroupType::AttBankLeft,
+        orbitx_config::RcsRole::BankRight => ThrusterGroupType::AttBankRight,
+        orbitx_config::RcsRole::LinXPlus => ThrusterGroupType::AttRight,
+        orbitx_config::RcsRole::LinXMinus => ThrusterGroupType::AttLeft,
+        orbitx_config::RcsRole::LinYPlus => ThrusterGroupType::AttUp,
+        orbitx_config::RcsRole::LinYMinus => ThrusterGroupType::AttDown,
+        orbitx_config::RcsRole::LinZPlus => ThrusterGroupType::AttForward,
+        orbitx_config::RcsRole::LinZMinus => ThrusterGroupType::AttBack,
+    }
+}
+
+/// 按声明构造 RCS（payload_satbus 契约 v1.4，架构文档 §4.8）：
+/// 每项声明 → `Thruster::new(pos, dir, thrust_n, Isp 220 s)` 追加在主推之后，
+/// 再按 `role` 映射 `ThrusterGroupType` 分组——**同组多喷口合法**
+/// （`thruster_indices` 多成员，`max_thrust_sum` = 组内声明推力 Σ）。
+/// `add_default_rcs` 公式注入与 runtime `inject_default_rcs` 派发随 v1.4
+/// 「物理 = 外观单一真相源」用户裁决退役；v1.2 力矩方向修复的布局语义由
+/// 声明 role 语义承载。 ThrusterGroups 建立后 `caps.rcs_groups` 自动投影
+/// （R-7.2 零改动口径）；声明推进器天然吃 vessel 级内罐池（R-8.3 构造成立）。
+pub fn add_declared_rcs(vessel: &mut Vessel, nozzles: &[orbitx_config::RcsThrusterConfig]) {
+    let base_idx = vessel.thrusters.len();
+    // 推进剂锚点（2026-12-07 神舟推进舱精化，用户裁定跟锚点）：神舟 RCS 实为
+    // **单组元肼**（astronautica + 灰机wiki 双证：返回舱「无水肼浓度检测」），
+    // Isp ≈220 s [推算口径]——恰回原硬编码值。独立供给结构类比成立（独立肼池
+    // + 高压气瓶挤压，与主推双组元池物理隔离）；气量由每级 `rcs_gas_kg` 独立
+    // 承载（标定 = runs/SZ_PROP_CALIB/，工程定值 50 kg）。
+    let rcs_isp = 220.0;
+    for nz in nozzles {
+        // 坐标系装载边界（2026-12-07 RCS_FRAME_AUDIT 裁定，与 vessel.rs dock 边界
+        // 同待遇同形式）：sim.toml 的 rcs_thrusters pos/dir 由导出器按 **Godot 右手
+        // 系**（设计根系）写出，orbitx 体架为**左手系**——横向数字直读即镜像
+        // （dock 抛罩视觉交叉同根因；此前「role 成对对称掩盖 + 另行审计」欠账在此
+        // 收口）。pos/dir 的 z 分量在此翻转（S·v·S 向量形式）= 单一边界装载。
+        // 对闭环层零影响：组主导力矩轴镜像不变，力矩符号由
+        // `killrot::axis_pos_level_torque_sign` 运行端实测自校准；开环语义
+        // （lin_z 平移方向、puff 喷口↔受力点对应、冻结符号表单一约定）由此对齐
+        // 设计意图。机器定值：sim-rocket/docs/collab/payload_satbus/runs/
+        // RCS_FRAME_AUDIT/audit_result.json（恒等式 cross(S·p,S·F)=−S·cross(p,F)）。
+        vessel.thrusters.push(Thruster::new(
+            Vec3::new(nz.pos[0], nz.pos[1], -nz.pos[2]),
+            Vec3::new(nz.dir[0], nz.dir[1], -nz.dir[2]),
+            nz.thrust_n,
+            rcs_isp,
+        ));
+    }
+    // 按 role 分组：12 role 各收集组内下标（空 role 跳过不建组）。
+    let roles = [
+        (
+            orbitx_config::RcsRole::PitchUp,
+            ThrusterGroupType::AttPitchUp,
+        ),
+        (
+            orbitx_config::RcsRole::PitchDown,
+            ThrusterGroupType::AttPitchDown,
+        ),
+        (orbitx_config::RcsRole::YawLeft, ThrusterGroupType::AttYawLeft),
+        (
+            orbitx_config::RcsRole::YawRight,
+            ThrusterGroupType::AttYawRight,
+        ),
+        (orbitx_config::RcsRole::BankLeft, ThrusterGroupType::AttBankLeft),
+        (
+            orbitx_config::RcsRole::BankRight,
+            ThrusterGroupType::AttBankRight,
+        ),
+        (orbitx_config::RcsRole::LinXPlus, ThrusterGroupType::AttRight),
+        (orbitx_config::RcsRole::LinXMinus, ThrusterGroupType::AttLeft),
+        (orbitx_config::RcsRole::LinYPlus, ThrusterGroupType::AttUp),
+        (orbitx_config::RcsRole::LinYMinus, ThrusterGroupType::AttDown),
+        (
+            orbitx_config::RcsRole::LinZPlus,
+            ThrusterGroupType::AttForward,
+        ),
+        (orbitx_config::RcsRole::LinZMinus, ThrusterGroupType::AttBack),
+    ];
+    for (role, group_type) in roles {
+        let mut indices: Vec<usize> = Vec::new();
+        let mut max_thrust_sum = 0.0;
+        for (k, nz) in nozzles.iter().enumerate() {
+            if nz.role == role {
+                indices.push(base_idx + k);
+                max_thrust_sum += nz.thrust_n;
+            }
+        }
+        if !indices.is_empty() {
+            vessel
+                .thruster_groups
+                .push(ThrusterGroup::new(group_type, indices, max_thrust_sum));
+        }
+    }
+}
+
 /// 为 Vessel 创建默认的 12 推进器 RCS 布局。
+///
+/// **已退役（payload_satbus 契约 v1.4，架构文档 §4.8）**：生产链路零调用——
+/// 公式注入随「物理 = 外观单一真相源」用户裁决退役，RCS 改走
+/// [`add_declared_rcs`] 声明构造。本函数仅存历史锚点与存量测试夹具价值
+/// （保留以避免跨分支测试红窗；退役清理随集成期统一进行）。
 ///
 /// 移植自 Orbiter `CreateDefaultAttitudeSet`（`Vessel.cpp:2133`）。
 ///
@@ -94,43 +199,44 @@ pub fn add_default_rcs(vessel: &mut Vessel, size: f64, max_thrust: f64) {
     let lin_thrust = max_thrust / 6.0;
     let rcs_isp = 220.0;
 
-    // ── 旋转组（6 推进器）──
-    // 俯仰向上：在 z=+size 处产生 +Y 力。
+    // ── 旋转组（6 推进器；力偶成对反向——2026-12-04 力矩方向修复：
+    // 原移植 #2/#4/#5 三台方向取反半边错，六组力矩同号 → 各轴单向执行器）──
+    // 俯仰向上：在 z=+size 处产生 +Y 力 → 力矩 −X。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, size),
         Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 俯仰向下：在 z=-size 处产生 -Y 力。
+    // 俯仰向下：在 z=-size 处产生 +Y 力 → 力矩 +X（与俯仰上反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, -size),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 偏航左：在 z=+size 处产生 -X 力。
+    // 偏航左：在 z=+size 处产生 -X 力 → 力矩 −Y。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, size),
         Vec3::new(-1.0, 0.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 偏航右：在 z=-size 处产生 +X 力。
+    // 偏航右：在 z=-size 处产生 -X 力 → 力矩 +Y（与偏航左反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(0.0, 0.0, -size),
-        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 滚转左：在 x=+size 处产生 -Y 力。
+    // 滚转左：在 x=+size 处产生 +Y 力 → 力矩 +Z。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(size, 0.0, 0.0),
-        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
         rot_thrust,
         rcs_isp,
     ));
-    // 滚转右：在 x=-size 处产生 +Y 力。
+    // 滚转右：在 x=-size 处产生 +Y 力 → 力矩 −Z（与滚转左反向成对）。
     vessel.thrusters.push(Thruster::new(
         Vec3::new(-size, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),

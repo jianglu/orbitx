@@ -17,7 +17,15 @@ impl ShutdownFlag {
     }
 
     pub fn request(&self) {
-        self.inner.store(true, Ordering::SeqCst);
+        // [shutdown-audit] 首次请求时落调用栈审计：区分 ctrl_c / 客户端
+        // Shutdown 命令 / 空载期命令等触发源（「仿真无响应」定位用）。
+        // swap 与 store 语义等价；幂等重入不重复记。
+        if !self.inner.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                backtrace = %std::backtrace::Backtrace::force_capture(),
+                "[shutdown-audit] ShutdownFlag::request() fired (backtrace = caller)"
+            );
+        }
     }
 
     pub fn is_requested(&self) -> bool {

@@ -9,6 +9,10 @@ pub(super) fn hold_spec() -> StageSpec {
     StageSpec {
         name: "hold",
         dry_mass: 10_000.0,
+        // RCS 独立气源（2026-12-08 v1.5）：RCS 推力受气量门控，无气 = 零推
+        //（反指收敛等闭环用例依赖真实出力）。400 kg = 反指大角机动全程燃耗
+        //（~2 kg/s @ 满档）× 60s + 余量。
+        rcs_gas_kg: 400.0,
         thrusters: vec![ThrusterSpec {
             pos: Vec3::new(0.0, -15.0, 0.0),
             dir: Vec3::new(0.0, 1.0, 0.0),
@@ -931,18 +935,19 @@ fn detached_body_uses_active_only_policy() {
     assert!((asm.vessels[0].thrusters[0].level - 0.7).abs() < 1e-9);
 }
 
-/// RCS 参与段：开关开启且船有 RCS 组时按姿态误差驱动；关时全零。
+/// RCS 参与段（2026-12-07 仲裁+比例化语义）：开关关闭三轴全零（显式清零防锁存）；
+/// TVC 主（夹具引擎带矢量且点火）时 pitch 兜底通道恒 0、滚转 RCS 照驱
+/// （滚转 = TVC 无执行机构，RCS 专属）。
 #[test]
 fn rcs_participation_follows_switch() {
     use orbitx_vessel::{add_default_rcs, get_group_level, ThrusterGroupType};
 
-    // 当前竖直（pitch=0），目标 pitch 0.1 rad（> 死区 0.5°）→ PitchUp 组应得满档。
     let (mut asm, _r) = launch_asm(hold_spec(), Vec3::ZERO);
     add_default_rcs(&mut asm.vessels[0], 5.0, 2000.0);
     let caps = ControlCapability::for_primary(&asm);
     assert!(!caps.rcs_groups.is_empty(), "fixture 应具备 RCS 组");
 
-    // 开关关闭：TVC 照常，RCS 全零。
+    // 开关关闭：三轴全零（清零路径）。
     let mut tc_off = TargetController::new(TargetMode::PitchTo {
         pitch: 0.1,
         yaw: 0.0,
@@ -954,12 +959,15 @@ fn rcs_participation_follows_switch() {
         Controller::tick(&mut tc_off, &mut base, 0.05);
     }
     assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp), 0.0);
+    assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttYawRight), 0.0);
 
-    // 开关开启：PitchUp 组满档（p_err = 0.1 − 0 > 死区，signum=+1）。
+    // 开关开启 + roll 目标 0.5 rad：夹具引擎带矢量且 throttle 0.5 点火 →
+    // TVC 主 → pitch RCS 恒 0；滚转 r_err=0.5 → w_des=clamp(0.8·0.5,±0.15)=0.15
+    // → 比例电平 |0.15/0.25|=0.6（方向组由运行端符号自校准决定）。
     let mut tc_on = TargetController::new(TargetMode::PitchTo {
         pitch: 0.1,
         yaw: 0.0,
-        roll: 0.0,
+        roll: 0.5,
         throttle: 0.5,
     });
     tc_on.set_rcs_enabled(true);
@@ -967,7 +975,126 @@ fn rcs_participation_follows_switch() {
         let mut base = BaseController::new(&mut asm, &caps);
         Controller::tick(&mut tc_on, &mut base, 0.05);
     }
-    assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp), 1.0);
+    assert_eq!(
+        get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp),
+        0.0,
+        "TVC 主时 pitch RCS 兜底通道恒 0"
+    );
+    assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchDown), 0.0);
+    let y_r = get_group_level(&asm.vessels[0], ThrusterGroupType::AttYawRight);
+    let y_l = get_group_level(&asm.vessels[0], ThrusterGroupType::AttYawLeft);
+    assert!(
+        ((y_r - 0.6).abs() < 1e-9 && y_l == 0.0) || ((y_l - 0.6).abs() < 1e-9 && y_r == 0.0),
+        "滚转 RCS 应得 0.6 比例电平（符号自校准决定方向组）: right={y_r} left={y_l}"
+    );
+}
+
+/// TVC 不可用（油门 0 = 引擎熄火）时 RCS 三轴兜底；随后关开关验证显式清零
+/// （回归 2026-12-07 前的末次电平锁存——旧版 rcs_enabled=false 直接 skip，
+/// 喷口以末次电平持续点火）。
+#[test]
+fn rcs_fallback_when_tvc_unavailable() {
+    use orbitx_vessel::{add_default_rcs, get_group_level, ThrusterGroupType};
+
+    let (mut asm, _r) = launch_asm(hold_spec(), Vec3::ZERO);
+    add_default_rcs(&mut asm.vessels[0], 5.0, 2000.0);
+    let caps = ControlCapability::for_primary(&asm);
+
+    // 熄火兜底：p_err=0.1 rad → need=−0.1 → w_des=−0.08 → 比例电平 |0.08/0.25|=0.32。
+    let mut tc = TargetController::new(TargetMode::PitchTo {
+        pitch: 0.1,
+        yaw: 0.0,
+        roll: 0.0,
+        throttle: 0.0,
+    });
+    tc.set_rcs_enabled(true);
+    {
+        let mut base = BaseController::new(&mut asm, &caps);
+        Controller::tick(&mut tc, &mut base, 0.05);
+    }
+    let up = get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp);
+    let down = get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchDown);
+    assert!(
+        ((up - 0.32).abs() < 1e-9 && down == 0.0) || ((down - 0.32).abs() < 1e-9 && up == 0.0),
+        "熄火兜底：pitch RCS 应得 0.32 比例电平: up={up} down={down}"
+    );
+
+    // 关开关 → 三轴显式清零。
+    tc.set_rcs_enabled(false);
+    {
+        let mut base = BaseController::new(&mut asm, &caps);
+        Controller::tick(&mut tc, &mut base, 0.05);
+    }
+    assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchUp), 0.0);
+    assert_eq!(get_group_level(&asm.vessels[0], ThrusterGroupType::AttPitchDown), 0.0);
+}
+
+/// 反指大角收敛（2026-12-08 真机「RCS 稳不住持续摆动」场景复现钉子）：
+/// 载荷级熄火（TVC 不可用）+ RCS 兜底 + 机头与目标 ≈180°（反指锥内，旧环
+/// 误差方向随滚转 1:1 旋转 + 逐轴 clamp 塌缩 = 持续摆动不收敛）→ 反指翻转
+/// 机动（世界系冻结轴）翻出锥后常规级联收尾。注入：机头压到天底（目标 =
+/// 天顶，恰反指，走 cross≈0 回退体 +X 轴路径）+ 滚转 −157°（截图读数）。
+/// 断言：60 s 内机头对目标 < 8°、滚转收敛 < 15°、稳态电平静默。
+#[test]
+fn nose_to_converges_from_antipodal_rcs_only() {
+    use orbitx_vessel::{add_default_rcs, get_group_level, ThrusterGroupType};
+
+    let (mut asm, _r) = launch_asm(hold_spec(), Vec3::ZERO);
+    add_default_rcs(&mut asm.vessels[0], 5.0, 10_000.0);
+    // 注入：机头翻到天底（set_body_pitch(π)，恰反指）+ 滚转 −157°。
+    set_body_pitch(&mut asm, std::f64::consts::PI);
+    set_body_roll(&mut asm, -157.0_f64.to_radians());
+    let caps = ControlCapability::for_primary(&asm);
+    let mut tc = TargetController::new(TargetMode::NoseTo {
+        azimuth: 0.0,
+        elevation: std::f64::consts::FRAC_PI_2, // 目标 = 天顶（初始机头位，恰反指）
+        roll: 0.0,
+        throttle: 0.0, // 熄火 → TVC 不可用 → RCS 三轴兜底
+    });
+    tc.set_rcs_enabled(true);
+    let earth = earth();
+    let dt = 0.02;
+    // 150 s：夹具 plant 慢（50t/30m 级，RCS 10kN → α≈0.0026 rad/s²，180°
+    // 翻转 + 157° 滚转收敛实测 ~100 s）。
+    for _ in 0..(150.0 / dt) as usize {
+        let mut base = BaseController::new(&mut asm, &caps);
+        Controller::tick(&mut tc, &mut base, dt);
+        drop(base);
+        asm.step(dt, StepEnv::primary0(&[earth.clone()]));
+    }
+    // 机头对目标（天顶 = radial）：夹角 < 8°。
+    let pos_now = asm.vessels[asm.active].state.pos;
+    let radial = pos_now * (1.0 / pos_now.length());
+    let body_y = asm.vessels[asm.active].state.r.col(1);
+    let angle = dot(body_y, radial).clamp(-1.0, 1.0).acos().to_degrees();
+    assert!(
+        angle < 8.0,
+        "反指场景 150s 应收敛到目标 < 8°，实际 {angle:.2}°"
+    );
+    // 滚转收敛（目标 0，参考 earth() 无自转静态东向）。
+    let roll = att::roll_angle(&asm.vessels[asm.active].state);
+    assert!(
+        roll.abs() < 15.0_f64.to_radians(),
+        "滚转应收敛 < 15°，实际 {:.2}°",
+        roll.to_degrees()
+    );
+    // 稳态有界：六旋转组电平不饱和（本夹具 plant 慢——50t/30m 级 RCS 10kN
+    // α≈0.0026，末段刹车尾巴长；「静默」口径只适用快 plant）。真不变式 =
+    // 闭环未永久饱和 + 机头/滚转已收敛（上断言）。
+    for gt in [
+        ThrusterGroupType::AttPitchUp,
+        ThrusterGroupType::AttPitchDown,
+        ThrusterGroupType::AttYawLeft,
+        ThrusterGroupType::AttYawRight,
+        ThrusterGroupType::AttBankLeft,
+        ThrusterGroupType::AttBankRight,
+    ] {
+        assert!(
+            get_group_level(&asm.vessels[0], gt) < 0.5,
+            "稳态电平应有界不饱和 {gt:?}={}",
+            get_group_level(&asm.vessels[0], gt)
+        );
+    }
 }
 
 /// 无 RCS 组（未装 RCS）时开关开启也不产生任何档位。

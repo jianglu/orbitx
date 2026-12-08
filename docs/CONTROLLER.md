@@ -117,9 +117,21 @@ pub trait WorkFlow {
 
 `TargetController` 不 own caps（caps 由 Runtime/WorkFlow 拥有，避免 tick 时 `&mut self` 与 `base.caps()` 借用冲突），只 own 算法状态。caps 变化由拥有者换，`TargetController` 经 `base` 观察新 caps，算法状态保留。
 
+### RCS 参与（TargetController，Godot R 键开关）——反指大角机动（2026-12-08）
+
+**反指大角翻转机动**：机头-目标夹角 > 150°（`nose_dir_error` 反指邻域病态——误差方向随滚转 1:1 旋转 + 逐轴 clamp 方向塌缩 = 持续摆动，2026-12-08 真机载荷级实锤：目标/机头夹角 178° 时环路永不收敛）进入**单通道梯形剖面翻转**：速率 `min(RCS_FLIP_W_MAX=0.3 rad/s, K·angle_remaining)`——远段恒速 0.3（plant 横向 α 支撑，178° ~15 s）、近段比例减速（<5° 退出时残速 ≈ K×5° 与常规环匹配 = **无过冲回摆**）；通道 = 世界系最小旋转轴 `cross(nose, d̂)`（≈180° 退化回退 d̂ 垂直分量 → 再退化体 +X，同 π 分支约定）的**体架分量最大通道**，**其余两通道速率制动**（wd=0）；退出 < 5° 交回常规级联。单轴旋转 = 主轴旋转（对称惯量欧拉耦合为零）+ 制动轴阻尼 = 稳定；世界系轴 + 体架单通道 = 无漂移互相喂送（多通道跟踪世界轴实测离轴翻滚，已弃）。
+
+**左手运动学 Sense 修正（同日，三重机器实证）**：RCS 兜底 need 的 ep/ey（`nose_dir_error` 右手分解约定）相对实际左手旋转 Sense **反号**——实证：①翻转 ω.x>0 使夹角 180→4.9 收敛 ②退出后按旧符号 ω.x<0 发散（pitch_now −4.9→−34）③线性化 d(pitch)/dt=−ω.x。dir 路径取 **(−ep,−ey)**（与 TVC `apply_tvc_stack_dir` 同款——旧注「只服务万向节符号」系误诊，实为运动学 Sense 修正，TVC/GD 两路径同需）；roll 同修（机器验证 d(roll_angle)/dt=−ω.y ⇒ 闭合需 ω.y=−K·err）。None 路径（PitchTo CLI）的 −(pitch_t−p_cur) 已是修正后符号（保持）。滚转误差**连续化锁存**（roll_err_cont）：wrap(±180) 边界符号歧义防抖——本帧连续误差 = 上帧连续误差 + wrap(本帧原始差)，翻转后滚转读数恰落 ±180 的长路径续航不换向。
+
 ### RCS 参与（TargetController，Godot R 键开关）
 
-`TargetController.set_rcs_enabled(bool)`（`InputCmd::SetRcsEnabled`）控制叠加的 RCS 姿态通道，与 TVC 目标值**无关**（WASDQE 恒写 TVC 目标）。tick 末段：开关开 **且** `caps.rcs_groups` 非空时，按姿态误差 bang-bang 驱动——误差 = 目标角 − 当前角（`attitude_errors()` 返回**当前角**，非差值；roll 差做 ±π wrap），死区 0.5°，出死区按符号满档 `set_rcs(group_id, RotAxis, ±1)`，入死区清 0。三轴各一组同档；**roll 仅 RCS 可执行**（无差动矢量/气动翼）。开关关或无组时全 0（`RotAxis::{Pitch, Yaw, Bank}`——滚转叫 Bank，见 `orbitx-vessel/src/rcs`）。
+`TargetController.set_rcs_enabled(bool)`（`InputCmd::SetRcsEnabled`）控制叠加的 RCS 姿态通道。**2026-12-07 语义定稿（级联位置→速率环 + 比例电平 + TVC 主仲裁，重写三轮收敛史：纯角度 bang-bang 死极限环 → 相平面+手工符号正反馈发散（实测 ROL +412/−285°/s）→ 现版运行端符号自校准）**：
+
+- **仲裁（TVC 主，RCS 专滚转 + 兜底）**：`tvc::stack_has_authority`（lit 集内存在 `max_gimbal>0` 且推力>0 引擎，与 TVC 执行链同口径）为真 → pitch/yaw 两轴归 TVC，RCS 仅驱动滚转（Yaw 通道 = 绕体 +Y，TVC 无滚转执行机构）；TVC 不可用（熄火/无矢量/无组）→ RCS 三轴兜底。
+- **级联环**：need = 体轴剩余旋转分量（pitch/yaw 取 `nose_dir_error` 原值 / roll 取 ±π wrap 差）；`ω_des = clamp(K·need, ±W_MAX)`（K=0.8 /s、W_MAX=0.15 rad/s ≈8.6°/s）；速率死区 0.01 rad/s；**比例电平** `level = t_sign(axis)·clamp(w_err/W_SAT, ±1)`（W_SAT=0.25 rad/s）——替换旧 ±1 满档 bang-bang（死区边缘全档脉冲互咬 = 抖振根源）。
+- **符号自校准**：`t_sign = killrot::axis_pos_level_torque_sign(gv, axis)` 按组所属体实测组净力矩投影符号（Pitch→X、Yaw→Y、Bank→Z，通道名=力矩轴口径），声明布局变化零重推导。注意 **2026-12-07 RCS 喷口装载 z 翻转**（`add_declared_rcs` 边界，dock 同待遇）：组物理力矩符号相对声明系翻转，由自校准吸收；slice 回显符号相应镜像（03 §2.2 已按翻转后机器定值重冻结）。
+- **开关关或无组时三轴全 0**——每 tick 显式清零（旧版 skip 会让末次电平锁存喷口持续点火，已修）。
+- 手动 RCS **无平移（lin）通道**：协议无 lin 命令、键位未绑（Orbiter 数值键盘平移无对应物；物理层 6 lin 组完备但无消费者）。
 
 ### 发射门禁（预发射 hold，Godot「发射」按钮/空格）
 
@@ -208,6 +220,70 @@ pub enum Control {
 5. Runtime 读 **post-step** telemetry → 切片
 
 渲染显示步进后数据。会话暂停/倍速等**不**经 Controller/WorkFlow。
+
+**payload_satbus 扩展（R-7/R-8，2026-12-04）**：RCS 直驱写轴注册表与 KillRot tick
+挂接遵守冻结顺序——控制 tick → `GraphWorkFlow::take_rcs_written()` → killrot tick
+（控制 tick 之后、结构判定之前；单测 WB-4 固化，详见下节）。
+
+## KillRot 消旋（payload_satbus R-8；v4 量纲闭合离散律）
+
+**新模块**：`crates/orbitx-controller/src/killrot/`（INS-OC）。载荷激活序列开启
+RCS 后自动消旋；退出阈值 `|ω| < 1e-5 rad/s`（`killrot::EXIT_OMEGA_RAD_S`）。
+
+**控制律（实现权威 = 需求 R-8 v4；公式出处 = 经典刚体动力学，Goldstein
+《Classical Mechanics》第 5 章）**：
+
+```text
+主轴系（I = diag(I_x, I_y, I_z) 绝对惯量 kg·m²（Vessel::inertia_about_com）；
+ω 体体系 rad/s；dt = 物理步长）：
+  τ_i = I_i·ω_i/dt + (I_k − I_j)·ω_j·ω_k        （(i,j,k) 为循环序）
+  level_i = clamp(τ_i / τ_max_i, −1, +1)
+  τ_max_i（MaxAngularMoment）= 旋转组推力和 × 力臂
+                              = (max_thrust/2) × size（add_default_rcs 布局）
+写 6 旋转组（经 set_attitude_rot）；|ω| < 1e-5 → 释放 6 组、armed → idle。
+```
+
+**量纲闭合（机器证明级，WB-2）**：两项同为 N·m 方可相加；任取 ω/I/dt 按律写
+level 经真实执行器一步后 ω′ ≈ 0（±1e-12 相对容差）。律的 `τ_i` 语义 = 一步归零
+所需动力学力矩的取反（τ_i = −T_req_i，三轴循环序逐轴成立）；level 映射的执行器
+力矩方向符号由布局实测（`axis_pos_level_torque_sign` 读正组首喷口 r×F 主导轴），
+不硬编码组语义。
+
+**orbiter 字面公式量纲不一致结论（仅行为参照，禁照抄）**：orbiter
+`Vessel.cpp:3890-3917`（KillRot navmode）第一项 `−ω·I·SimDT` 为**角动量量纲**
+（kg·m²/s × s），第二项 `(I_k−I_j)·ω_j·ω_k` 为**力矩量纲**（N·m），直接相加不
+闭合——第一项实际贡献 ∝ SimDT、数值上可忽略，行为退化为「主要补偿陀螺耦合项」
+的近似 bang-bang。单测 `wb2_orbiter_literal_formula_fails_same_harness` 以同一
+断言架固化「字面公式无法一步归零」的机器证明。orbiter 的组选择逻辑
+（arot>0 → 正组）与 `set_attitude_rot` 正负组映射逐轴等价，此行为参照成立。
+
+**触发与优先级（冻结）**：
+1. **臂控**：`rcs_enabled == true` 且 vessel 存在 RCS 旋转组且未被销毁
+   （per-vessel：!detached && !crashed && !destroyed）；
+2. **TargetController 引导中不介入**：`attitude_targets_opt().is_some()` 同源判定，
+   由宿主折算进臂控使能（runtime 传 `rcs_enabled && !guided`）→ 本拍整体 no-op
+   （armed 挂起、不写不清——接管拍引导/手控同拍已写入的电平不被本模块清除，
+   bang-bang 优先防打架）；
+3. **直驱轴不覆盖**：`GraphWorkFlow::take_rcs_written()` 登记的本拍
+   `(vessel_index, axis)` 命中轴跳过，其余轴照写；
+4. **燃料耗尽**：RCS 无燃料无推力 → level 写入无效、模式保持 armed、无崩溃无
+   错误刷屏（FM-7，声明性；`wb4_fuel_exhausted_armed_suspended` 固化）。
+
+**臂控为电平触发**：`rcs_enabled == true` 自动启用，无需显式 arm（宿主
+`SimBundle.killrot: KillRotState` 持跨步状态，Default = Idle）；退出后阈值附近
+无写入抖动——收敛拍释放 6 组回 Idle，后续 tick 立即再判收敛、零写入
+（`wb3_exit_does_not_rearm` 固化）。失能（调用方传 false）= 挂起不释放，
+接管拍电平主权交引导/手控。API = 自由函数
+`killrot::tick(&mut Assembly, &mut KillRotState, rcs_enabled, &[(usize, RotAxis)], dt)`
+（INS-OR 已落挂接调用的对齐形态）。
+
+**RCS 真值通道扩展注记（super 类图扩口，冻结）**：`apply_input` WorkFlow 臂增加
+`InputCmd::SetRcsEnabled` 处理（WorkFlow 控制态存 `rcs_enabled` 标志 +
+`rcs_state()` 回读，缺省 false 零回归）——属 orbitx-runtime 接线（INS-OR）；本
+crate 侧配套 = `WorkFlow` trait 直驱写轴注册表 / 激活事件取走 / 分离后 caps
+重建通知三默认方法（`take_rcs_written` / `take_activated_events` /
+`after_separation`，OC↔OR 冻结接口；`GraphWorkFlow` 覆写，线性工作流缺省空）
+与 KillRot tick 入口。
 
 ## 热路径性能
 

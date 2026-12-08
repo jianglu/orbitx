@@ -47,6 +47,28 @@ pub fn tick(
     // 1 Control @ T0（读上一步切片；第一步尚无切片）
     sim.control.tick(&mut sim.asm, &sim.last_slice, dt);
 
+    // 1.5 StageActivated 事件入 TTL 队列（payload_satbus R-6，OC↔OR 接口 #3）：
+    // 控制 tick 内图编排可能 set_active——取走即清，入队打产生步，窗口出队
+    // 随切片下发（`stage_activated_events`，镜像 separations 重发语义）。
+    let activated_events = sim.control.take_activated_events();
+    sim.activated.enqueue(activated_events);
+    // v8 帆板事件排水（镜像 activated；SimBundle.solar）。
+    let solar_events = sim.control.take_solar_events();
+    sim.solar.enqueue(solar_events);
+
+    // 1.6 KillRot 挂接（payload_satbus R-8；冻结顺序 03 §8.2-R7：控制 tick →
+    // take_rcs_written → killrot tick；结构判定之前）。优先级②：TargetController
+    // 引导中 no-op（`attitude_targets_opt` 与 slice `has_attitude_target` 同源
+    // 判定——Manual 常驻引导目标，KillRot 天然只在纯直驱图程序中生效）。
+    let rcs_written = sim.control.take_rcs_written();
+    let guided = sim.control.attitude_targets_opt().is_some();
+    let rcs_armed = sim.control.rcs_enabled_cmd() && !guided;
+    {
+        let sim_b = &mut *sim;
+        let crate::session::SimBundle { asm, killrot, .. } = sim_b;
+        orbitx_controller::killrot::tick(asm, killrot, rcs_armed, &rcs_written, dt);
+    }
+
     // 2 环境 @ T0
     sim.world.psys.update();
     let surface = sim.world.psys.primary_surface();
@@ -218,6 +240,8 @@ pub fn tick(
     };
     separations.enqueue(born_step, new_seps);
     separations.prune(born_step, clock.warp());
+    sim.activated.prune(born_step, clock.warp());
+    sim.solar.prune(born_step, clock.warp());
     let slice = build_slice(clock, sim, stepping, separations);
     sim.last_slice = slice.clone();
     TickOutcome::Stepped {
@@ -263,11 +287,23 @@ pub(crate) fn build_slice(
                 || (primary.contains(&i)
                     && i != asm.active
                     && v.thrusters.iter().any(|t| t.max_thrust > 0.0));
+            // RCS 六轴带符号电平（payload_satbus R-7；符号约定表 03 §2.2）：
+            // 真值 = 该轴正负组 get_group_level 之差；连续比例电平 [−1,+1]
+            // （v1.5 TargetController 比例化，旧 bang-bang ±1 为其特例）。
+            let (rcs_rot_x, rcs_rot_y, rcs_rot_z, rcs_lin_x, rcs_lin_y, rcs_lin_z) =
+                rcs_axis_levels(v);
             StageTelem {
                 name: v.name.clone(),
                 fuel_pct: fp,
                 active: i == asm.active && primary.contains(&i),
                 detached: v.detached,
+                // v8 载荷释放切片位（2026-12-08）：载荷体 = undock keep 侧，v.detached
+                // 恒 false（leave 侧才翻）——释放态走**独立字段**，勿混入 detached：
+                // detached 的 GD 语义 = 「该级视觉已拆离主控根」，stages[].detached
+                // 翻沿被 _collect_pending_detach 扫掠消费 → 载荷级节点被搬进分离
+                // 体根 = 视觉冻结（「释放后姿态不动」回归）。GD 面板归属与 N9 门禁
+                // 消费 payload_released。
+                payload_released: payload_stage_released(v),
                 crashed: v.crashed,
                 firing,
                 empty_fuel: v.fuel_mass() < 1.0,
@@ -275,6 +311,17 @@ pub(crate) fn build_slice(
                 fuel: v.fuel_mass(),
                 throttle,
                 vessel_index: i as u32,
+                is_payload_unit: v.is_payload_unit,
+                rcs_rot_x,
+                rcs_rot_y,
+                rcs_rot_z,
+                rcs_lin_x,
+                rcs_lin_y,
+                rcs_lin_z,
+                // RCS 独立气源余量百分比（2026-12-07 v1.5；无装载 = 0）。
+                rcs_gas_percent: v.rcs_gas_percent(),
+                // 本步冻结的 RCS 推力门控系数（有效电平口径 = 指令 × 此值）。
+                rcs_thrust_scale: v.rcs_gas_scale_frozen,
             }
         })
         .collect();
@@ -295,7 +342,7 @@ pub(crate) fn build_slice(
 
     let (pitch_t, yaw_t, roll_t) = sim.control.attitude_targets();
     let has_att_target = sim.control.attitude_targets_opt().is_some();
-    let (rcs_enabled, has_rcs) = sim.control.rcs_state();
+    let (rcs_enabled, has_rcs) = sim.control.rcs_state(asm);
 
     let mu = GGRAV * sim.world.psys.primary_surface().mass;
     let el = Elements::calculate(pos, vel, mu, 0.0);
@@ -381,6 +428,10 @@ pub(crate) fn build_slice(
         separated_events: separations.telem(clock),
         nose_target: nose_target_body.unwrap_or_default(),
         explosion_events: sim.structural.telem(),
+        // 级段激活事件 TTL 快照（payload_satbus R-6）：窗口内每片重发，消费端
+        // 按 (born_t_ms, stage) 去重——与 separated_events 完全同构。
+        stage_activated_events: sim.activated.telem(clock),
+        solar_events: sim.solar.telem(clock),
         launchpad: LaunchpadTelem {
             lat_deg: lat,
             lng_deg: lng,
@@ -495,6 +546,36 @@ fn bottom_elevation_m(asm: &Assembly, earth_radius: f64) -> f64 {
     asm.primary_bottom_point()
         .map(|p| p.length() - earth_radius)
         .unwrap_or_else(|| asm.state.pos.length() - earth_radius)
+}
+
+/// v8 载荷释放判定（切片 `stages[].payload_released` 数据源，2026-12-08）：
+/// 载荷体 = undock **keep 侧**（新主控箭体），`v.detached` 不翻（leave 侧才置
+/// true，见 `Assembly::undock`）——真机实证「释放后点载荷仍开载荷舱面板、释放
+/// 按钮不置灰」根因。按连接口判定：载荷体无任何已连接 dock = 已释放。
+/// ⚠ 勿把本位混入 `detached`：detached 的 GD 语义 = 视觉已拆离主控根，
+/// stages[].detached 翻沿被 _collect_pending_detach 扫掠消费 → 载荷级节点被
+/// 搬进分离体根 = 视觉冻结（「释放后姿态不动」回归，2026-12-08 实证）。
+/// 纯函数（tick_tests 单测锚点）。
+pub(crate) fn payload_stage_released(v: &orbitx_vessel::Vessel) -> bool {
+    v.is_payload_unit && !v.docks.iter().any(|d| d.connected_to.is_some())
+}
+
+/// 逐 vessel RCS 六轴带符号电平（payload_satbus R-7，符号约定表 03 §2.2 冻结；
+/// 与 `set_attitude_rot`/`set_attitude_lin` 正负组映射 rcs/mod.rs 一致）：
+/// 真值 = 该轴**正组 − 负组** `get_group_level` 之差（连续比例电平 [−1,+1]，
+/// v1.5 比例化后 bang-bang ±1 为特例）；
+/// 镜像 `stages[].throttle` 尾焰口径（mem.rs 注记）。返回
+/// `(rot_x, rot_y, rot_z, lin_x, lin_y, lin_z)`。
+fn rcs_axis_levels(v: &orbitx_vessel::Vessel) -> (f64, f64, f64, f64, f64, f64) {
+    use orbitx_vessel::{get_group_level, ThrusterGroupType as G};
+    let lvl = |g: G| get_group_level(v, g);
+    let rot_x = lvl(G::AttBankRight) - lvl(G::AttBankLeft); // 滚转：+1 = BankRight
+    let rot_y = lvl(G::AttPitchUp) - lvl(G::AttPitchDown); // 俯仰：+1 = PitchUp
+    let rot_z = lvl(G::AttYawRight) - lvl(G::AttYawLeft); // 偏航：+1 = YawRight
+    let lin_x = lvl(G::AttRight) - lvl(G::AttLeft);
+    let lin_y = lvl(G::AttUp) - lvl(G::AttDown);
+    let lin_z = lvl(G::AttForward) - lvl(G::AttBack);
+    (rot_x, rot_y, rot_z, lin_x, lin_y, lin_z)
 }
 
 /// 焦点遥测构建。
