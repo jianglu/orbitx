@@ -288,7 +288,8 @@ pub(crate) fn build_slice(
                     && i != asm.active
                     && v.thrusters.iter().any(|t| t.max_thrust > 0.0));
             // RCS 六轴带符号电平（payload_satbus R-7；符号约定表 03 §2.2）：
-            // 真值 = 该轴正负组 get_group_level 之差，bang-bang 恒 ∈ {−1,0,+1}。
+            // 真值 = 该轴正负组 get_group_level 之差；连续比例电平 [−1,+1]
+            // （v1.5 TargetController 比例化，旧 bang-bang ±1 为其特例）。
             let (rcs_rot_x, rcs_rot_y, rcs_rot_z, rcs_lin_x, rcs_lin_y, rcs_lin_z) =
                 rcs_axis_levels(v);
             StageTelem {
@@ -296,6 +297,13 @@ pub(crate) fn build_slice(
                 fuel_pct: fp,
                 active: i == asm.active && primary.contains(&i),
                 detached: v.detached,
+                // v8 载荷释放切片位（2026-12-08）：载荷体 = undock keep 侧，v.detached
+                // 恒 false（leave 侧才翻）——释放态走**独立字段**，勿混入 detached：
+                // detached 的 GD 语义 = 「该级视觉已拆离主控根」，stages[].detached
+                // 翻沿被 _collect_pending_detach 扫掠消费 → 载荷级节点被搬进分离
+                // 体根 = 视觉冻结（「释放后姿态不动」回归）。GD 面板归属与 N9 门禁
+                // 消费 payload_released。
+                payload_released: payload_stage_released(v),
                 crashed: v.crashed,
                 firing,
                 empty_fuel: v.fuel_mass() < 1.0,
@@ -310,6 +318,10 @@ pub(crate) fn build_slice(
                 rcs_lin_x,
                 rcs_lin_y,
                 rcs_lin_z,
+                // RCS 独立气源余量百分比（2026-12-07 v1.5；无装载 = 0）。
+                rcs_gas_percent: v.rcs_gas_percent(),
+                // 本步冻结的 RCS 推力门控系数（有效电平口径 = 指令 × 此值）。
+                rcs_thrust_scale: v.rcs_gas_scale_frozen,
             }
         })
         .collect();
@@ -536,9 +548,22 @@ fn bottom_elevation_m(asm: &Assembly, earth_radius: f64) -> f64 {
         .unwrap_or_else(|| asm.state.pos.length() - earth_radius)
 }
 
+/// v8 载荷释放判定（切片 `stages[].payload_released` 数据源，2026-12-08）：
+/// 载荷体 = undock **keep 侧**（新主控箭体），`v.detached` 不翻（leave 侧才置
+/// true，见 `Assembly::undock`）——真机实证「释放后点载荷仍开载荷舱面板、释放
+/// 按钮不置灰」根因。按连接口判定：载荷体无任何已连接 dock = 已释放。
+/// ⚠ 勿把本位混入 `detached`：detached 的 GD 语义 = 视觉已拆离主控根，
+/// stages[].detached 翻沿被 _collect_pending_detach 扫掠消费 → 载荷级节点被
+/// 搬进分离体根 = 视觉冻结（「释放后姿态不动」回归，2026-12-08 实证）。
+/// 纯函数（tick_tests 单测锚点）。
+pub(crate) fn payload_stage_released(v: &orbitx_vessel::Vessel) -> bool {
+    v.is_payload_unit && !v.docks.iter().any(|d| d.connected_to.is_some())
+}
+
 /// 逐 vessel RCS 六轴带符号电平（payload_satbus R-7，符号约定表 03 §2.2 冻结；
 /// 与 `set_attitude_rot`/`set_attitude_lin` 正负组映射 rcs/mod.rs 一致）：
-/// 真值 = 该轴**正组 − 负组** `get_group_level` 之差，bang-bang 恒 ∈ {−1,0,+1}；
+/// 真值 = 该轴**正组 − 负组** `get_group_level` 之差（连续比例电平 [−1,+1]，
+/// v1.5 比例化后 bang-bang ±1 为特例）；
 /// 镜像 `stages[].throttle` 尾焰口径（mem.rs 注记）。返回
 /// `(rot_x, rot_y, rot_z, lin_x, lin_y, lin_z)`。
 fn rcs_axis_levels(v: &orbitx_vessel::Vessel) -> (f64, f64, f64, f64, f64, f64) {

@@ -250,8 +250,9 @@ pub struct StageTelem {
     /// serde default false = 普通级（旧 runtime 零回归）。
     #[serde(default)]
     pub is_payload_unit: bool,
-    /// 逐 vessel RCS 轴电平（`payload_satbus` R-7，带符号 bang-bang，恒 ∈
-    /// {−1, 0, +1}）：真值 = 该轴正负组 `get_group_level` 之差。符号约定表
+    /// 逐 vessel RCS 轴电平（`payload_satbus` R-7，带符号连续比例电平
+    /// [−1,+1]；v1.5 比例化，bang-bang ±1 为特例）：真值 = 该轴正负组
+    /// `get_group_level` 之差。符号约定表
     /// 冻结于 03 §2.2（+1 点亮正组：rot_x→AttBankRight / rot_y→AttPitchUp /
     /// rot_z→AttYawRight；lin_x→AttRight / lin_y→AttUp / lin_z→AttForward），
     /// 与 Godot puff 镜像经 WB-15 对拍钉死。additive：serde default 0 = 无
@@ -268,6 +269,24 @@ pub struct StageTelem {
     pub rcs_lin_y: f64,
     #[serde(default)]
     pub rcs_lin_z: f64,
+    /// RCS 独立高压气源余量百分比 [0,100]（2026-12-07 v1.5「每级一罐」，
+    /// `Vessel::rcs_gas_percent`）。additive：serde default 0 = 无装载 / 旧
+    /// runtime 未填（零回归）。
+    #[serde(default)]
+    pub rcs_gas_percent: f64,
+    /// 本步实际应用的 RCS 推力门控系数 [0,1]（2026-12-07 有效电平口径：
+    /// 气柱视觉真值 = 指令电平 `rcs_rot/lin_*` × 此值——指令回显不过推力
+    /// 门控，气量 0 时指令非零但物理推力恒零，气柱必须跟随门控口径）。
+    /// additive：serde default 0 = 旧 runtime 未填（puff 恒停 = 保守侧）。
+    #[serde(default)]
+    pub rcs_thrust_scale: f64,
+    /// v8 载荷释放位（2026-12-08）：载荷体 = undock keep 侧，`detached` 恒
+    /// false（leave 侧才翻）——释放态走**独立字段**，勿混入 detached（其 GD
+    /// 语义 = 视觉已拆离主控根，翻沿被分离扫掠消费 → 载荷视觉冻结）。
+    /// 消费方：GD 面板归属（is_payload_unit ∧ payload_released → 卫星载荷
+    /// 面板）/ N9 释放门禁。additive：serde default false = 旧 runtime 零回归。
+    #[serde(default)]
+    pub payload_released: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -429,6 +448,9 @@ impl Slice {
                     rcs_lin_x: s.rcs_lin_x,
                     rcs_lin_y: s.rcs_lin_y,
                     rcs_lin_z: s.rcs_lin_z,
+                    rcs_gas_percent: s.rcs_gas_percent,
+                    rcs_thrust_scale: s.rcs_thrust_scale,
+                    payload_released: s.payload_released,
                 })
                 .collect(),
             attitude: Some(crate::AttitudeTelem {

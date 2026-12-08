@@ -1,7 +1,7 @@
 //! `build_focus_telem` 口径契约（P4.5 修订）：pos/vel/r 恒取焦点船原点状态，
 //! 不随 `asm.state` 的双语义（pad 钉死 = 主级原点 / 飞行 = 簇质心）漂移。
 
-use super::{build_focus_telem, build_slice, flatten_mat3, visual_throttle};
+use super::{build_focus_telem, build_slice, flatten_mat3, payload_stage_released, visual_throttle};
 use crate::cli::test_runtime_args;
 use crate::runtime::clock::Clock;
 use crate::runtime::separation_queue::SeparationQueue;
@@ -9,6 +9,75 @@ use crate::session::build_sim_bundle;
 use orbitx_math::{StateVectors, Vec3};
 use orbitx_vessel::assembly::Assembly;
 use orbitx_vessel::presets;
+use orbitx_vessel::stage_spec_from_config;
+
+/// v8 载荷释放切片位（2026-12-08「释放后点载荷仍开载荷舱面板」回归锚）：
+/// 载荷体 = undock **keep 侧**，`v.detached` 不翻（保活语义）——切片释放位
+/// 走**独立字段** `stages[].payload_released`（数据源 = `payload_stage_released`；
+/// ⚠ 勿混入 detached：其翻沿被 GD 分离扫掠消费 → 载荷视觉冻结）。
+#[test]
+fn payload_stage_released_by_dock_state_after_undock() {
+    // S1（宿主）↔ P1（载荷体，顶口对接）
+    let mut s1 = stage_spec_from_config(&mk_stage("S1", 6000.0, false));
+    s1.docks = Some(vec![
+        orbitx_vessel::DockPort::with_rot(
+            orbitx_math::Vec3::new(0.0, -1.0, 0.0),
+            orbitx_math::Vec3::new(0.0, -1.0, 0.0),
+            orbitx_math::Vec3::new(0.0, 0.0, 1.0),
+        ),
+        orbitx_vessel::DockPort::with_rot(
+            orbitx_math::Vec3::new(0.0, 1.0, 0.0),
+            orbitx_math::Vec3::new(0.0, 1.0, 0.0),
+            orbitx_math::Vec3::new(0.0, 0.0, 1.0),
+        ),
+    ]);
+    let p1 = stage_spec_from_config(&mk_stage("P1", 2108.5664, true));
+    let mut asm = Assembly::with_dock_links(
+        &[s1, p1],
+        StateVectors::default(),
+        &[(0, 1, 1, 0)],
+    );
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("P1 存在");
+    assert!(
+        !payload_stage_released(&asm.vessels[p_idx]),
+        "挂接态（有连接口）= 未释放"
+    );
+    // 释放（真链路：罩门禁已过前提；直接 undock 载荷体口）
+    let port = asm.vessels[p_idx]
+        .docks
+        .iter()
+        .position(|d| d.connected_to.is_some())
+        .expect("P1 有连接口");
+    let (host_id, host_port) = asm.vessels[p_idx].docks[port]
+        .connected_to
+        .expect("connected_to");
+    // release_payload 同款焦点迁移（undock 前切 active=载荷 → keep=载荷侧；
+    // 不切则载荷成 leave 侧被 detached，与真链路不符）
+    asm.active = p_idx;
+    asm.undock(host_id, host_port, 35.14);
+    assert!(
+        !asm.vessels[p_idx].detached,
+        "载荷体 = keep 侧，v.detached 保活语义不翻"
+    );
+    assert!(
+        payload_stage_released(&asm.vessels[p_idx]),
+        "无连接口 = 已释放（切片 payload_released 字段数据源）"
+    );
+}
+
+/// 最小 StageConfig 构造（is_payload_unit 随真链路落位；StageConfig 无
+/// Default，走 from_toml_str）。
+fn mk_stage(name: &str, dry: f64, is_pu: bool) -> orbitx_config::StageConfig {
+    let toml = format!(
+        "name = \"t\"\nclass = \"t\"\n[[stages]]\nname = \"{name}\"\ndry_mass = {dry}\nlength = 4.0\nradius = 1.2\nseparation_impulse = 35.14\nis_payload_unit = {is_pu}\n"
+    );
+    let cfg = orbitx_config::RocketConfig::from_toml_str(&toml).expect("stage toml");
+    cfg.stages[0].clone()
+}
 
 /// 钉死态：`asm.state` 被 pad.rs 覆盖为主级原点状态 → focus 与主级原点一致。
 #[test]
