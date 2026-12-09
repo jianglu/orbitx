@@ -56,7 +56,10 @@ fn payload_stage_released_by_dock_state_after_undock() {
         .connected_to
         .expect("connected_to");
     // release_payload 同款焦点迁移（undock 前切 active=载荷 → keep=载荷侧；
-    // 不切则载荷成 leave 侧被 detached，与真链路不符）
+    // 不切则载荷成 leave 侧被 detached，与真链路不符）。
+    // 注：真链路 release_payload 会按拆分时实际质量比**动态反解 vsep**（声明
+    // 值 = 载荷体目标离开速度 v_des 语义，2026-12-08）——本测试直调 undock
+    // 钉原始 vsep 管道语义，不走动态反解。
     asm.active = p_idx;
     asm.undock(host_id, host_port, 35.14);
     assert!(

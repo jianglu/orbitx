@@ -67,7 +67,7 @@ fn roundtrip_falcon9() {
                 rcs_gas_kg: None,
             structural: None,
                 thermal: None,
-                separation_tumble_rad_s: 0.0,
+                separation_tumble_rad_s: Some(0.0),
                 // payload_satbus §2.1 新键缺省（字面构造与旧档同语义；
                 // v1.4：rcs_max_thrust_n 退役 → rcs_thrusters[]）。
                 rcs_thrusters: None,
@@ -104,7 +104,7 @@ fn roundtrip_falcon9() {
                 rcs_gas_kg: None,
             structural: None,
                 thermal: None,
-                separation_tumble_rad_s: 0.0,
+                separation_tumble_rad_s: Some(0.0),
                 // payload_satbus §2.1 新键缺省（字面构造与旧档同语义；
                 // v1.4：rcs_max_thrust_n 退役 → rcs_thrusters[]）。
                 rcs_thrusters: None,

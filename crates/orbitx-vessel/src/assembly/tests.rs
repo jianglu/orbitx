@@ -113,6 +113,158 @@ fn detached_step_keeps_origin_frame_without_com_jump() {
 }
 
 #[test]
+fn rebuild_then_step_keeps_primary_frame_without_cg_jump() {
+    // primary 侧口径回归（2026-12-09 真机「抛罩瞬间下移 5.3m」锚，与上面
+    // detached 侧姊妹测试对称）：rebuild 播种组合体 SV 用 primary_cg，步进
+    // 簇内部 cg 含 com_body（真质心）。两口径错位 δ = Σm·R·com_body/Σm 时，
+    // rebuild 后第一次 step 尾部按真质心反解 → 主栈沿长轴瞬移 δ。真机档案：
+    // S1 干质心偏离满载原点 → δ≈5.3m，罩瓣 telem 不动 → 相对下移。
+    // 构造：底级 com_body=0（干心/罐均在原点），上级 dry_center=(0,5,0) 无罐
+    // → com_body=5；分离后 keep=上级单船，δ = com_body = 5m。
+    let i_cyl = crate::stage::cylinder_inertia(1000.0, 1.0, 10.0);
+    let s1 = StageSpec {
+        name: "CG-S1",
+        dry_mass: 1000.0,
+        dry_center: Vec3::ZERO,
+        dry_inertia: i_cyl,
+        tanks: vec![crate::stage::TankSpec {
+            id: 1,
+            max_mass: 1000.0,
+            mass: 1000.0,
+            pos: Vec3::ZERO,
+            inertia: i_cyl,
+            efficiency: 1.0,
+        }],
+        length: 10.0,
+        radius: 1.0,
+        separation_impulse: 2.0,
+        ..Default::default()
+    };
+    let s2 = StageSpec {
+        name: "CG-S2",
+        dry_mass: 1000.0,
+        dry_center: Vec3::new(0.0, 5.0, 0.0),
+        dry_inertia: i_cyl,
+        length: 10.0,
+        radius: 1.0,
+        separation_impulse: 2.0,
+        ..Default::default()
+    };
+    let mut asm = Assembly::new(&[s1, s2], StateVectors::default());
+    asm.ground = GroundContact::Off;
+    asm.state.pos = Vec3::new(6.8e6, 0.0, 0.0);
+    asm.separate_stage();
+    assert!(asm.vessels[0].detached);
+    let com2 = asm.vessels[1].com_body();
+    assert!(com2.y > 4.0, "测试前提：keep 级 com_body 非零，实际 {:?}", com2);
+    // 清分离冲量与角速度：纯口径回归只关心 rebuild 后一步零位移。
+    for v in &mut asm.vessels {
+        v.state.vel = Vec3::ZERO;
+        v.state.omega = Vec3::ZERO;
+    }
+    asm.state.vel = Vec3::ZERO;
+    asm.state.omega = Vec3::ZERO;
+    let active = asm.active;
+    let p0 = asm.vessels[active].state.pos;
+    asm.step_primary(0.05, StepEnv::primary0(&[]));
+    let drift = (asm.vessels[active].state.pos - p0).length();
+    assert!(
+        drift < 1e-6,
+        "rebuild 后一步主栈漂移 {} m（primary_cg 原点平均口径泄漏）",
+        drift
+    );
+}
+
+#[test]
+fn radial_undock_then_step_keeps_stack_without_cg_jump() {
+    // 径向分离器路径（StrapOnLeaf → undock）口径回归：keep = 轴向栈
+    // {S1(com_body=2), S2(com_body=0)}，径向甩掉小艇后 rebuild 播种 + 一步
+    // 主栈步进——修复前主栈瞬移 −R·δ（δ = keep 真质心 − 原点平均 = 1.333m），
+    // 侧挂小艇 telem 不动 → 相对主栈跳变（径向分离「贴箭体/瞬移」同类）。
+    let i_cyl = crate::stage::cylinder_inertia(1000.0, 1.0, 10.0);
+    let dock = |pos: Vec3, dir: Vec3| {
+        crate::dock::DockPort::with_rot(pos, dir, Vec3::new(0.0, 0.0, 1.0))
+    };
+    let s1 = StageSpec {
+        name: "RU-S1",
+        dry_mass: 1000.0,
+        dry_center: Vec3::new(0.0, 4.0, 0.0), // com_body = 4×1000/2000 = 2（罐在原点）
+        dry_inertia: i_cyl,
+        length: 10.0,
+        radius: 1.0,
+        separation_impulse: 2.0,
+        tanks: vec![crate::stage::TankSpec {
+            id: 1,
+            max_mass: 1000.0,
+            mass: 1000.0,
+            pos: Vec3::ZERO,
+            inertia: i_cyl,
+            efficiency: 1.0,
+        }],
+        docks: Some(vec![
+            dock(Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            dock(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+        ]),
+        ..Default::default()
+    };
+    let s2 = StageSpec {
+        name: "RU-S2",
+        dry_mass: 1000.0,
+        dry_center: Vec3::ZERO,
+        dry_inertia: i_cyl,
+        length: 10.0,
+        radius: 1.0,
+        separation_impulse: 2.0,
+        docks: Some(vec![dock(
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        )]),
+        ..Default::default()
+    };
+    let boat = StageSpec {
+        name: "RU-Boat",
+        dry_mass: 500.0,
+        dry_center: Vec3::ZERO,
+        dry_inertia: i_cyl,
+        length: 10.0,
+        radius: 1.0,
+        separation_impulse: 2.0,
+        docks: Some(vec![dock(
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        )]),
+        ..Default::default()
+    };
+    let mut asm =
+        Assembly::with_dock_links(&[s1, s2, boat], StateVectors::default(), &[(0, 0, 1, 0), (0, 1, 2, 0)]);
+    asm.ground = GroundContact::Off;
+    asm.state.pos = Vec3::new(6.8e6, 0.0, 0.0);
+    // 径向甩小艇（undock 直调，= perform_separate 的 StrapOnLeaf 臂）。
+    let boat_id = asm.vessels[2].id;
+    let left = asm.undock(boat_id, 0, 2.0);
+    assert_eq!(left, vec![2], "径向小艇应拆走");
+    assert_eq!(asm.components.len(), 2, "keep = 轴向栈两船");
+    // 清分离冲量/反冲/角速度：纯口径回归只关心 rebuild 后一步零位移。
+    for v in &mut asm.vessels {
+        v.state.vel = Vec3::ZERO;
+        v.state.omega = Vec3::ZERO;
+    }
+    asm.state.vel = Vec3::ZERO;
+    asm.state.omega = Vec3::ZERO;
+    let p1 = asm.vessels[0].state.pos;
+    let p2 = asm.vessels[1].state.pos;
+    asm.step_primary(0.05, StepEnv::primary0(&[]));
+    let d1 = (asm.vessels[0].state.pos - p1).length();
+    let d2 = (asm.vessels[1].state.pos - p2).length();
+    assert!(
+        d1 < 1e-6 && d2 < 1e-6,
+        "径向 undock 后一步主栈漂移 S1={} S2={} m（primary_cg 口径泄漏）",
+        d1,
+        d2
+    );
+}
+
+#[test]
 fn with_dock_links_empty_is_single_components() {
     let stages = presets::falcon9();
     let asm = Assembly::with_dock_links(&stages[..1], StateVectors::default(), &[]);
@@ -1272,7 +1424,7 @@ fn user_s1_b1() -> Vec<StageSpec> {
             max_radius_m: 1.76221,
         }),
         separation_impulse: 4.0,
-        separation_tumble_rad_s: 0.5,
+        separation_tumble_rad_s: Some(0.5),
         cd_mach: vec![(0.0, 0.3)],
         docks: Some(vec![DockPort::with_rot(
             Vec3::new(0.0, -0.01646, 0.0),
@@ -1549,6 +1701,7 @@ fn fairing_pair(tumble: f64) -> Assembly {
         length: 8.0,
         radius: 1.9,
         separation_impulse: 2.0,
+        dry_inertia: crate::stage::default_pmi(1.9, 8.0, 3000.0),
         docks: Some(vec![crate::dock::DockPort::with_rot(
             Vec3::new(1.9, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
@@ -1562,7 +1715,8 @@ fn fairing_pair(tumble: f64) -> Assembly {
         length: 10.0,
         radius: 1.9,
         separation_impulse: 2.0,
-        separation_tumble_rad_s: tumble,
+        dry_inertia: crate::stage::default_pmi(1.9, 10.0, 500.0),
+        separation_tumble_rad_s: Some(tumble),
         is_fairing_shell: true,
         docks: Some(vec![crate::dock::DockPort::with_rot(
             Vec3::new(-1.9, 0.0, 0.0),
@@ -1607,6 +1761,31 @@ fn wb11_fairing_undock_mass_ratio_and_tumble_035() {
 }
 
 #[test]
+fn wb11_fairing_tumble_decays_tau2s() {
+    // 翻滚衰减（2026-12-08 用户拍板「一正一反」观感收敛）：罩瓣分离体角速度
+    // 指数衰减 τ=2s——总转角 ≈ ω0·τ ≈ 0.7 rad（40°）封顶，永不转至头朝下。
+    let mut asm = fairing_pair(0.35);
+    let f1_id = asm.vessels[1].id;
+    let _ = asm.undock(f1_id, 0, 2.0);
+    let w0 = asm.vessels[1].state.omega.length();
+    let env = StepEnv::primary0(&[]);
+    for _ in 0..100 {
+        asm.step(0.02, env);
+    }
+    let w1 = asm.vessels[1].state.omega.length();
+    assert!(
+        w1 < w0 * 0.6 && w1 > w0 * 0.2,
+        "t=2s |ω| 应衰减至 ω0·e^(-1)≈0.129 附近（got {w1}，w0={w0}）"
+    );
+    // 长时间后角速度趋零（碎片稳定，无持续翻滚）。
+    for _ in 0..400 {
+        asm.step(0.02, env);
+    }
+    let w2 = asm.vessels[1].state.omega.length();
+    assert!(w2 < 0.35 * 0.05, "t=10s |ω| 应趋零（got {w2}）");
+}
+
+#[test]
 fn wb11_undock_omega_r_coupling_term_sign() {
     // ω×r 牵连（assembly/mod.rs rotvel）：组合体 ω=+Z、罩瓣在 +X 侧 →
     // 牵连速度 = ω×r 沿 −Y 叠加到 leave。
@@ -1623,15 +1802,56 @@ fn wb11_undock_omega_r_coupling_term_sign() {
 }
 
 #[test]
-fn wb11_tumble_zero_falls_back_025() {
-    // 既有兜底语义回归：缺省 0 → 0.25 rad/s（对比用例，与 0.35 断言互补）。
+fn wb11_tumble_explicit_zero_is_symmetric() {
+    // 显式 0 = 对称释放无力矩（2026-12-08 用户裁定「一正一反」不符合实际）：
+    // 罩瓣声明 0 → undock 后 |ω| = 0，两瓣保持姿态纯径向漂离。
     let mut asm = fairing_pair(0.0);
     let f1_id = asm.vessels[1].id;
     let _ = asm.undock(f1_id, 0, 2.0);
     let omega = asm.vessels[1].state.omega;
     assert!(
+        omega.length() < 1e-9,
+        "显式零翻滚应无力矩（got {omega:?}）"
+    );
+}
+
+#[test]
+fn wb11_tumble_absent_falls_back_025() {
+    // 旧包字段缺席（None）→ 0.25 兜底（≈14°/s）：径向侧挂分离无翻滚观感即
+    // 「贴着飞」的既有语义保持（对比 Some(0) 显式零用例）。
+    let module = StageSpec {
+        name: "S2",
+        dry_mass: 3000.0,
+        length: 8.0,
+        radius: 1.9,
+        separation_impulse: 2.0,
+        docks: Some(vec![crate::dock::DockPort::with_rot(
+            Vec3::new(1.9, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )]),
+        ..Default::default()
+    };
+    let f1 = StageSpec {
+        name: "F1",
+        dry_mass: 500.0,
+        length: 10.0,
+        radius: 1.9,
+        separation_impulse: 2.0,
+        docks: Some(vec![crate::dock::DockPort::with_rot(
+            Vec3::new(-1.9, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )]),
+        ..Default::default()
+    };
+    let mut asm = Assembly::with_dock_links(&[module, f1], StateVectors::default(), &[(0, 0, 1, 0)]);
+    let f1_id = asm.vessels[1].id;
+    let _ = asm.undock(f1_id, 0, 2.0);
+    let omega = asm.vessels[1].state.omega;
+    assert!(
         (omega.length() - 0.25).abs() < 1e-9,
-        "缺省兜底 0.25，got |ω|={}",
+        "字段缺席应兜底 0.25，got |ω|={}",
         omega.length()
     );
 }

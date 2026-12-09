@@ -211,7 +211,18 @@ pub fn rel_docking_pos(mine: &DockGeometry, target: &DockGeometry) -> (Vec3, M3)
         + cs.y * (as_.z * bs.x - as_.x * bs.z)
         + cs.z * (as_.x * bs.y - as_.y * bs.x);
 
-    let r = if den.abs() < 1e-18 {
+    // 近退化守卫（2026-12-09 真机「抛罩一正一反/头冲下」根因）：den = |as×bs|²
+    // 量级 = (|as||bs|sinθ)²。精确平行时为 0，旧守卫（1e-18）只挡精确零——
+    // 导出端角度六位舍入尾巴（π−3.14159 = 2.65e-6 rad 混进 dock rot）把 den
+    // 抬到 ~7e-12 绕过守卫，近奇异线性系统连同向约束的**反号噪声差**
+    // （as−bs 与 at−bt 反号）一起放大成 Rz(180°) 翻转/任意垃圾架（用户档案
+    // 实测 F1 = 箭体×diag(−1,−1,1) 头冲下、F2 = 恒等架）。退化即滚转自由度
+    // 无解，恒等回退 = 罩瓣镜像网格按模块系（≡箭体系）烘焙的正确语义
+    // （干净值夹具探针实证：回退恒等时体架/位置与场景逐米吻合）。
+    // 阈值 sin²θ < 1e-8（θ < 0.0057°）：噪声 7e-12 深入兜住；真实非退化对
+    // 接（as⊥bs，sin²θ ≈ 1）远离阈值两个数量级以上。
+    let sin2 = den / (as_.length2() * bs.length2()).max(1e-18);
+    let r = if sin2.abs() < 1e-8 {
         M3::IDENTITY
     } else {
         M3::new(
@@ -359,7 +370,7 @@ pub fn supervessel_state_from_root(root_state: &SV, cg: Vec3) -> SV {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orbitx_math::{Matrix3, Vec3};
+    use orbitx_math::{mul, Matrix3, Vec3};
 
     /// `EulerInv_full` must invert `Euler_full` exactly.
     #[test]
@@ -595,5 +606,86 @@ mod tests {
             sv.vel
         );
         assert!((back.omega - sv.omega).length() < 1e-12);
+    }
+
+    /// 近退化 dock 对齐必须回退恒等（2026-12-09 真机「抛罩一正一反/头冲下」
+    /// 回归锚）。用户档案实测值（载入 z 翻转后口径）：S1 径向 dock 与罩瓣
+    /// dock 的 dir ≈ ±Z 而 rot 混入导出端 π 六位舍入尾巴（−2.65e-6 y 分量）
+    /// ——den ≈ 7e-12 绕过旧精确零守卫，近奇异系统把反号噪声差放大成
+    /// Rz(180°)（罩瓣体架 = 箭体×diag(−1,−1,1)，渲染头冲下）。守卫后必须
+    /// 恒等回退。
+    #[test]
+    fn rel_docking_pos_near_parallel_dock_falls_back_identity() {
+        // mine = S1 dock0（z 翻转后）；target = F1 dock（z 翻转后）——用户
+        // sc_cache 档案实测数值（π 尾巴原样保留）。
+        let mine = DockGeometry {
+            pos: Vec3::new(5.55e-17, 15.784215543416945, -1.3449142864146087e-5),
+            dir: Vec3::new(4.152e-17, -9.2e-19, -1.0),
+            rot: Vec3::new(0.0, -2.653589793475195e-6, 0.9999999999964793),
+        };
+        let target = DockGeometry {
+            pos: Vec3::new(0.0, 0.0, 1.336901521971921),
+            dir: Vec3::new(-4.152e-17, -2.6535897925552954e-6, 0.9999999999964793),
+            rot: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let (p, r) = rel_docking_pos(&mine, &target);
+        let a = r.as_array();
+        let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for (i, (x, w)) in a.iter().zip(ident).enumerate() {
+            assert!(
+                (x - w).abs() < 1e-6,
+                "r[{}] = {} 偏离恒等 {}（近退化未回退）",
+                i,
+                x,
+                w
+            );
+        }
+        // 位置 = dock 对位（本口 pos − r·对方 pos，r 恒等）。
+        let expect_p = mine.pos - target.pos;
+        assert!((p - expect_p).length() < 1e-9, "p {:?} 偏离 dock 对位", p);
+    }
+
+    /// 守卫不得误伤真实非退化对接：as⊥bs 的轴向对（S1 dock2 ↔ P1 dock，用户
+    /// 档案口径）仍走精确公式且结果 = 恒等（两 dir 本就反向、rot 同向）。
+    #[test]
+    fn rel_docking_pos_axial_pair_still_exact() {
+        let mine = DockGeometry {
+            pos: Vec3::new(5.55e-17, 17.869065543409608, 1.898147954507285e-5),
+            dir: Vec3::new(0.0, 0.9999999999964793, 2.653589793475195e-6),
+            rot: Vec3::new(0.0, -2.653589793475195e-6, 0.9999999999964793),
+        };
+        let target = DockGeometry {
+            pos: Vec3::new(0.0, -2.084850000000003, 0.0),
+            dir: Vec3::new(0.0, -1.0, 0.0),
+            rot: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let (p, r) = rel_docking_pos(&mine, &target);
+        // 契约：r·as = at、r·bs = bt（对接口 dir 反向、rot 同向），且 r 为
+        // 正交旋转（det=1）。非退化时公式给精确解（含 2.65e-6 微倾），非恒等。
+        let as_ = target.dir;
+        let bs = target.rot;
+        let at = -mine.dir;
+        let bt = mine.rot;
+        let ras = mul(r, as_);
+        let rbs = mul(r, bs);
+        assert!((ras - at).length() < 1e-9, "r·as {:?} vs at {:?}", ras, at);
+        assert!((rbs - bt).length() < 1e-9, "r·bs {:?} vs bt {:?}", rbs, bt);
+        let a = r.as_array();
+        // 正交性：各行单位长、两两垂直。
+        for row in 0..3 {
+            let (x, y, z) = (a[row * 3], a[row * 3 + 1], a[row * 3 + 2]);
+            let n = (x * x + y * y + z * z).sqrt();
+            assert!((n - 1.0).abs() < 1e-9, "row {} 范数 {}", row, n);
+        }
+        let dot01 = a[0] * a[3] + a[1] * a[4] + a[2] * a[5];
+        let dot02 = a[0] * a[6] + a[1] * a[7] + a[2] * a[8];
+        let dot12 = a[3] * a[6] + a[4] * a[7] + a[5] * a[8];
+        assert!(dot01.abs() < 1e-9 && dot02.abs() < 1e-9 && dot12.abs() < 1e-9);
+        let det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6])
+            + a[2] * (a[3] * a[7] - a[4] * a[6]);
+        assert!((det - 1.0).abs() < 1e-9, "det = {}", det);
+        // 位置 = dock 对位（本口 pos − r·对方 pos）。
+        let expect_p = mine.pos - mul(r, target.pos);
+        assert!((p - expect_p).length() < 1e-12, "p {:?} vs {:?}", p, expect_p);
     }
 }

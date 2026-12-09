@@ -360,14 +360,18 @@ impl Assembly {
             self.vessels[i].state.vel = base_vel + sep_dir_world * v_leave + rotvel;
             // 分离姿态扰动（鼻端外甩）：omega 沿 `长轴 × sep_dir`；级间
             // （sep ∥ 长轴）叉积趋零，天然不翻滚。绕质心旋加，不改动线速度。
-            // 数据缺省（sc_cache 等旧包无 `separation_tumble_rad_s` 字段，默认
-            // 0）时兜底 0.25 rad/s（≈14°/s，5s 转 72°）：径向侧挂分离无翻滚
-            // 观感即「贴着飞」；级间轴向分离叉积趋零不受兜底影响。
-            let tumble_spec = self.vessels[i].separation_tumble_rad_s;
-            let tumble = if tumble_spec.abs() > 1e-9 {
-                tumble_spec
-            } else {
-                0.25
+            // 帧语义（2026-12-08 实证）：世界系轴 + 体系 omega 为 R-4 真机目检
+            // 过的正确行为（回归测试 reproduce_radial_separation_s1_b1 钉住
+            // 鼻端外翻方向），勿改体系轴。
+            // 量值三态（2026-12-08 Option 化）：Some(x>0) = 声明翻滚率；**Some(0)
+            // = 显式零翻滚（对称释放无力矩——罩瓣口径，用户裁定「一正一反」
+            // 不符合实际）**；None（旧包键缺席）= 0.25 兜底（≈14°/s，5s 转 72°：
+            // 径向侧挂分离无翻滚观感即「贴着飞」；级间轴向分离叉积趋零不受
+            // 兜底影响）。
+            let tumble = match self.vessels[i].separation_tumble_rad_s {
+                Some(x) if x.abs() > 1e-9 => x,
+                Some(_) => 0.0,
+                None => 0.25,
             };
             if tumble.abs() > 1e-9 {
                 let long_axis_sv = mul(rrot_i, Vec3::new(0.0, 1.0, 0.0));
@@ -634,6 +638,12 @@ impl Assembly {
         self.state = state;
     }
 
+    /// 罩瓣翻滚衰减时间常数（2026-12-08 用户拍板「一正一反」观感收敛）：
+    /// 分离罩瓣角速度按指数衰减——总转角 ≈ ω0·τ ≈ 0.35×2 = 0.7 rad（40°）
+    /// 封顶，「甩开」观感保住、永不转至一正一反/头朝下（03 R-1 目检预期
+    /// 「切向翻滚不产生整体翻转观感」落地）。
+    const FAIRING_TUMBLE_DECAY_TAU_S: f64 = 2.0;
+
     fn step_detached(&mut self, dt: f64, env: StepEnv<'_>) {
         let primary: HashSet<usize> = self.components.iter().map(|c| c.vessel_index).collect();
         let detached_idx: Vec<usize> = self
@@ -668,6 +678,15 @@ impl Assembly {
             // component_state_vectors_round_trip_root 单测。
             let cg = self.vessels[vi].com_body();
             let mut state = supervessel_state_from_root(&self.vessels[vi].state, cg);
+            // 罩瓣翻滚衰减（**积分前施加于本步积分态**——写回会覆盖船态，衰减
+            // 必须落在 state 拷贝上才进得了积分；2026-12-08 首版衰减写船态被
+            // 回写覆盖 = 零效果）。角速度指数衰减 τ=2s——继承的基础自旋一并
+            // 衰减（罩瓣碎片结构阻尼近似，视觉无别）；仅罩瓣生效，助推器/
+            // 载荷体/级间碎片的自旋不受影响。
+            if self.vessels[vi].is_fairing_shell {
+                let damp = (-dt / Self::FAIRING_TUMBLE_DECAY_TAU_S).exp();
+                state.omega = state.omega * damp;
+            }
             self.step_rigid_cluster(&comps, &mut state, vi, tidaldamp, dt, env, false);
         }
     }
@@ -1145,7 +1164,24 @@ impl Assembly {
             .iter()
             .map(|c| self.vessels[c.vessel_index].mass())
             .collect();
-        center_of_mass(&self.components, &masses)
+        // 质量点 = 船原点 + 体坐标瞬时 COM（与 step_rigid_cluster 内部口径
+        // **逐字一致**，2026-12-09 真机「抛罩瞬间下移 5.3m」根因）：此前此处
+        // 用裸 rpos（原点平均），而步进簇内部 cg 含 com_body（真质心）——
+        // rebuild 播种的组合体 SV 与步进语义错位 δ = Σm·R·com_body/Σm，rebuild
+        // 后第一次 step 尾部按真质心反解 → 整个主栈沿长轴瞬移 δ（S1 干质心
+        // 偏离满载原点 ~5.3m；罩瓣 telem 不动 → 相对箭体瞬间下移）。统一后
+        // rebuild/writeback/step 三处 cg 同口径，往返恒等。
+        let mass_comps: Vec<SubVesselData> = self
+            .components
+            .iter()
+            .map(|c| {
+                let com = self.vessels[c.vessel_index].com_body();
+                let mut mc = c.clone();
+                mc.rpos = c.rpos + mul(c.rrot, com);
+                mc
+            })
+            .collect();
+        center_of_mass(&mass_comps, &masses)
     }
 
     fn component_pose(&self, vessel_index: usize) -> Option<(Vec3, Matrix3)> {
@@ -1157,6 +1193,23 @@ impl Assembly {
 
     fn vessel_index_by_id(&self, id: u64) -> Option<usize> {
         self.vessels.iter().position(|v| v.id == id)
+    }
+
+    /// 连通分量质量查询（拆分预演）：从 `start_id` 所在船 BFS（不经过
+    /// `excluded_id`），返回分量成员质量总和（dry + 当前推进剂 + RCS 气）。
+    /// 供拆分类命令在 undock 前按实际质量比动态反算 vsep（载荷释放 v_des
+    /// 「目标离开速度」语义，2026-12-08；已 detached 船不计入）。
+    pub fn component_mass_excluding(&self, start_id: u64, excluded_id: u64) -> f64 {
+        let Some(start) = self.vessel_index_by_id(start_id) else {
+            return 0.0;
+        };
+        let Some(excluded) = self.vessel_index_by_id(excluded_id) else {
+            return 0.0;
+        };
+        self.connected_component_excluding(start, excluded)
+            .iter()
+            .map(|&i| self.vessels[i].mass())
+            .sum()
     }
 
     /// 从 `start` BFS，不经过 `excluded`。

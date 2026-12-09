@@ -41,7 +41,7 @@ pub struct Vessel {
     pub bottom_offset_m: f64,
     pub separation_impulse: f64,
     /// 分离姿态扰动角速度 [rad/s]（鼻端外甩翻滚）。
-    pub separation_tumble_rad_s: f64,
+    pub separation_tumble_rad_s: Option<f64>,
     /// 归一化 PMI [m²]（绕当前质心，随烧耗刷新）。
     pub pmi: Vec3,
     /// 潮汐（重力梯度）阻尼系数，对应 Orbiter `tidaldamp`。

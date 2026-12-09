@@ -7,6 +7,7 @@
 //! 分离出 vessel 下标（Runtime/WorkFlow 据此重建 caps + 派生子控制器）。
 
 use crate::capability::{ControlCapability, SeparationKind};
+use orbitx_math::{mul, Vec3};
 use orbitx_vessel::{Assembly, ThrustReadout};
 
 /// 是否应自动分离（上层判据）：侧挂叶空燃料有推，或 active 空燃料有推且多级。
@@ -98,8 +99,46 @@ pub fn jettison_all(asm: &mut Assembly) -> Vec<usize> {
         .collect();
 
     let mut jettisoned = Vec::new();
-    for (id, port, sep) in targets {
-        jettisoned.extend(asm.undock(id, port, sep));
+    // 第一遍：全部 undock（vsep = 0 仅拆拓扑、不赋速度）——速度由第二遍对称
+    // 指派统一给：两瓣镜像外向动量互消、箭体零反冲，动量守恒精确（顺序
+    // undock 的反冲不对称问题根治）。
+    for (id, port, _) in &targets {
+        jettisoned.extend(asm.undock(*id, *port, 0.0));
+    }
+    // 第二遍：对称速度指派（2026-12-08 用户裁定「爆炸释放 = 对称的力」）。
+    // outward = 该瓣 dock dir 反向（世界系， dock dir 指向对接方 = 向内）；
+    // 每瓣 +outward·v_des（纯径向、零旋转、姿态保持）；两瓣镜像动量互消 →
+    // 箭体零反冲；不等质量时按净动量给箭体反冲（物理守恒）。
+    let mut shell_momentum = Vec3::ZERO;
+    for (id, port, v_des) in &targets {
+        let Some(vi) = asm.vessels.iter().position(|v| v.id == *id) else {
+            continue;
+        };
+        let d = asm.vessels[vi].docks[*port].dir;
+        let outward = mul(asm.vessels[vi].state.r, Vec3::new(-d.x, -d.y, -d.z));
+        let m = asm.vessels[vi].mass();
+        asm.vessels[vi].state.vel = asm.vessels[vi].state.vel + outward * (*v_des);
+        shell_momentum = shell_momentum + outward * (m * (*v_des));
+    }
+    // 箭体反冲 = −罩瓣净动量/箭体总质量（对称对 → 0；不等质量 → 物理守恒）。
+    let m_stack = {
+        let m_all: f64 = asm.vessels.iter().filter(|v| !v.detached).map(|v| v.mass()).sum();
+        (m_all - {
+            let mut mm = 0.0;
+            for (id, _, _) in &targets {
+                if let Some(v) = asm.vessels.iter().find(|v| v.id == *id) {
+                    mm += v.mass();
+                }
+            }
+            mm
+        })
+        .max(1e-3)
+    };
+    let recoil = shell_momentum * (-1.0 / m_stack.max(1e-3));
+    for v in &mut asm.vessels {
+        if !v.detached {
+            v.state.vel = v.state.vel + recoil;
+        }
     }
     jettisoned
 }
@@ -134,7 +173,7 @@ pub fn release_payload(asm: &mut Assembly) -> Result<Vec<usize>, &'static str> {
     }) else {
         return Ok(Vec::new()); // 幂等：无已挂载荷 = 空操作
     };
-    let (port, sep, host_dock) = {
+    let (port, host_dock) = {
         let v = &asm.vessels[idx];
         let port = v
             .docks
@@ -142,16 +181,33 @@ pub fn release_payload(asm: &mut Assembly) -> Result<Vec<usize>, &'static str> {
             .position(|d| d.connected_to.is_some())
             .ok_or("PAYLOAD_NOT_DOCKED")?;
         let host_dock = v.docks[port].connected_to.ok_or("PAYLOAD_NOT_DOCKED")?;
-        (port, v.separation_impulse, host_dock)
+        (port, host_dock)
     };
     // **从宿主侧 undock**（2026-12-08 真机实证修复「S1 上飞穿载荷」）：
     // undock 分离方向恒取 `−idx.docks[port].dir`，隐含约定「leave = idx 侧」
     // ——以载荷为 idx 时 active=载荷使 keep=载荷侧、leave=宿主栈违约，宿主栈
     // 拿 +dir（朝载荷）上飞穿载荷、载荷反被推向旧栈（相对合拢 vsep）。宿主
     // 口 dir 指向载荷（外侧），leave=宿主栈沿 −dir 下离、载荷反冲远离，方向
-    // 归正。sep 仍读载荷级 separation_impulse；keep/leave 两侧集合与质量分配
-    // 角色不变（leave=宿主栈），返回值仍 = 拆走侧旧栈下标列表。
+    // 归正。keep/leave 两侧集合与质量分配角色不变（leave=宿主栈），返回值仍
+    // = 拆走侧旧栈下标列表。
     let (host_id, host_port) = host_dock;
+    // **动态反解 vsep（2026-12-08）**：声明值语义 = **载荷体目标离开速度
+    // v_des**（校准口径 1.5 m/s，惯例带 1–2）。宿主侧 undock 后载荷在 keep
+    // 侧：载荷实际离开速度 = keep 反冲 v_struct = vsep×m_leave/m_tot
+    // （m_leave = 宿主栈，随构型变化）——旧静态 vsep 的反解假设 keep=BayBase
+    // alone（verify :823-828 旧口径），宿主栈连体时把载荷全值打飞（真机
+    // 「释放推力太强」，27.86 m/s ≈ 惯例带 14 倍）。按拆分时实际质量比反算
+    // `vsep = v_des×m_tot/m_leave`，载荷离开速度恒 = v_des，与构型无关。
+    // 声明值已由 verify_part_calibration 改写为目标速度直等（:826-828 新口径）。
+    let v_des = asm.vessels[idx].separation_impulse;
+    let payload_id = asm.vessels[idx].id;
+    let m_leave = asm.component_mass_excluding(host_id, payload_id);
+    let m_tot = asm.total_mass();
+    let sep = if m_leave > 1e-6 {
+        v_des * m_tot / m_leave
+    } else {
+        v_des
+    };
     // 焦点迁移（undock 前切 active；undock keep 侧 = 含 active 分量 → 载荷）
     asm.active = idx;
     Ok(asm.undock(host_id, host_port, sep))

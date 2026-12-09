@@ -353,6 +353,9 @@ impl StructuralState {
             else {
                 break;
             };
+            // 注：载荷体级 separation_impulse 自 2026-12-08 起 = v_des 目标离开
+            // 速度语义（1.5 m/s，release_payload 动态反解口径）——解体弹速对该级
+            // 碎片相应变小（与其他级分离器声明同量级化），预期行为非回归。
             let vsep = asm.vessels[vi].separation_impulse * EXPLOSION_SEP_MULT;
             asm.undock(vid, port, vsep);
         }
@@ -598,7 +601,7 @@ use orbitx_vessel::{StageSpec, StructuralSpec};
             length: 10.0,
             radius: 1.9,
             separation_impulse: 2.0,
-            separation_tumble_rad_s: 0.35,
+            separation_tumble_rad_s: Some(0.35),
             structural: Some(fairing_lim()),
             is_fairing_shell: true,
             docks: Some(vec![DockPort::with_rot(

@@ -336,11 +336,14 @@ fn v8_release_payload_direction_mutual_recession() {
         "释放后须互相远离（无合拢速度）：dp={dp:?} dv={dv:?} dot={}",
         dot(dp, dv)
     );
-    // 相对分离速度模长 = vsep（质量比只分大小不改和）
+    // 载荷离开速度 = 声明目标 v_des（动态反解语义，2026-12-08）：release_payload
+    // 按实际质量比反算 vsep 后，keep（载荷）反冲 v_struct 恒 = v_des——与宿主栈
+    // 质量无关。相对分离速度 |dv| = vsep_dyn = v_des×m_tot/m_leave（不再恒等
+    // 声明值，质量比只改 vsep 与栈反冲大小）。
     assert!(
-        (dv.length() - 35.14).abs() < 1e-6,
-        "相对分离速度 = separation_impulse，实得 {}",
-        dv.length()
+        (v_payload.length() - 35.14).abs() < 1e-6,
+        "载荷离开速度应恒 = 声明目标 v_des，实得 {}",
+        v_payload.length()
     );
     // COM 系线动量守恒：Σ(拆走侧 m·v) + 载荷 m·v ≈ 0（拆走侧各船同 v_leave，
     // 须全侧求和；mk 的质量参为干重，勿按单船近似）
@@ -351,6 +354,89 @@ fn v8_release_payload_direction_mutual_recession() {
     assert!(
         momentum.length() < 1e-6,
         "线动量守恒（COM 系），残差 {momentum:?}"
+    );
+}
+
+/// 动态反解（2026-12-08）：载荷离开速度恒 = 声明 v_des，**与宿主栈质量无关**
+/// ——旧静态 vsep 在宿主栈连体时把载荷全值打飞（真机「释放推力太强」，
+/// 27.86 m/s ≈ 惯例带 14 倍）。宿主栈加重一个数量级后载荷离开速度仍 = v_des。
+#[test]
+fn v8_release_payload_v_leave_config_independent() {
+    let mut asm = bay_and_payload();
+    let _ = jettison_all(&mut asm);
+    let _ = asm.take_pending_separations();
+    asm.active = 0;
+    let p_setup = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("载荷体 vessel 存在");
+    let v_des = 2.5;
+    asm.vessels[p_setup].separation_impulse = v_des;
+    // 宿主栈（非载荷、未 detached 全体）加重一个数量级：质量比反解应吃掉
+    // 构型差异——载荷离开速度不变。
+    for v in &mut asm.vessels {
+        if !v.is_payload_unit {
+            v.dry_mass *= 10.0;
+        }
+    }
+    let released = release_payload(&mut asm).expect("罩已抛应放行");
+    assert!(!released.is_empty(), "拆走侧非空");
+    let p_idx = asm
+        .vessels
+        .iter()
+        .position(|v| v.is_payload_unit)
+        .expect("载荷体 vessel 存在");
+    let v_payload = asm.vessels[p_idx].state.vel;
+    assert!(
+        (v_payload.length() - v_des).abs() < 1e-6,
+        "重栈构型下载荷离开速度仍应 = v_des（动态反解），got {}",
+        v_payload.length()
+    );
+    // 互相远离不变（方向语义回归锚）。
+    let stack_idx = released[0];
+    let dp = asm.vessels[p_idx].state.pos - asm.vessels[stack_idx].state.pos;
+    let dv = asm.vessels[p_idx].state.vel - asm.vessels[stack_idx].state.vel;
+    assert!(
+        dot(dp, dv) > 0.0,
+        "重栈构型下仍须互相远离：dp={dp:?} dv={dv:?}"
+    );
+}
+
+/// 纯径向分离（2026-12-08 用户裁定「对称爆炸释放 = 无力矩」）：jettison_all
+/// 后罩瓣**零旋转**（|ω| = 0，姿态保持）、纯径向漂离、两瓣互相远离。
+/// 铰链角速度试验已回滚（真机两瓣彻底翻转）。
+#[test]
+fn v8_jettison_radial_no_rotation() {
+    let mut asm = bay_and_payload();
+    for v in &mut asm.vessels {
+        if v.is_fairing_shell {
+            v.separation_impulse = 2.0;
+        }
+    }
+    let released = jettison_all(&mut asm);
+    assert_eq!(released.len(), 2, "双罩瓣全抛");
+    let _ = asm.take_pending_separations();
+    for &i in &released {
+        let v = &asm.vessels[i];
+        assert!(
+            v.state.omega.length() < 1e-9,
+            "罩瓣应零旋转（纯径向漂离），got |ω|={}",
+            v.state.omega.length()
+        );
+        assert!(
+            (v.state.vel.length() - 2.0).abs() < 1e-6,
+            "罩瓣径向离开速度应 = 声明值 2.0，got {}",
+            v.state.vel.length()
+        );
+    }
+    // 两瓣互相远离（对称漂离）。
+    let (a, b) = (released[0], released[1]);
+    let dp = asm.vessels[b].state.pos - asm.vessels[a].state.pos;
+    let dv = asm.vessels[b].state.vel - asm.vessels[a].state.vel;
+    assert!(
+        dot(dp, dv) > 0.0,
+        "两瓣应互相远离：dp={dp:?} dv={dv:?}"
     );
 }
 
